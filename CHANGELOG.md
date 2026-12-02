@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.10] - 2026-12-02
+
+### Fixed
+
+- **Zombie processes exhausted the NAS.** The Caddy containers (live and test)
+  had no init process. Their HTTPS health check runs busybox `wget`, which
+  starts an `ssl_client` helper; Caddy, as PID 1, never reaped it, so every
+  check (every 30 s) left a zombie behind — 15,781 by the time the NAS
+  struggled to start new processes. Both Caddy services now set `init: true`
+  (the app containers already did), and CI checks it in both compose files.
+
 ## [2.0.9] - 2026-11-18
 
 ### Added

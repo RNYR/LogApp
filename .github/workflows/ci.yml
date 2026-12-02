@@ -260,9 +260,17 @@ jobs:
           assert cfg["name"] == "sklad", cfg.get("name")
           assert cfg["volumes"]["sklad_data"]["name"] == "sklad_sklad_data", cfg["volumes"]
           assert cfg["volumes"]["caddy_data"]["name"] == "sklad_caddy_data", cfg["volumes"]
+          # Both containers run a wget health check; without an init process
+          # as PID 1 the exited helper processes pile up as zombies.
+          assert app.get("init") is True and caddy.get("init") is True, (app.get("init"), caddy.get("init"))
 
           print("compose renders as expected; published ports:", published)
           PY
+
+      # The test compose needs its .env.test to render; check the one setting
+      # that keeps zombie health-check helpers from piling up (see compose).
+      - name: Test stack containers run with an init process
+        run: test "$(grep -cE '^ {4}init: true$' docker-compose.test.yml)" -eq 2
 
       # The deploy scripts run on the NAS with no other test coverage.
       - name: Lint the production deploy scripts (shellcheck)

@@ -83,6 +83,11 @@ services:
     image: caddy:2-alpine
     container_name: sklad-test-caddy
     restart: unless-stopped
+    # An init process as PID 1 reaps orphaned children. Without it, every TLS
+    # health check below leaves a zombie: busybox wget runs an ssl_client
+    # helper that Caddy (PID 1) never reaps — ~2 per minute, until the NAS ran
+    # out of process slots (15,781 zombies, 2026-11).
+    init: true
     depends_on:
       - test-app
 
