@@ -270,7 +270,8 @@ jobs:
       # The test compose needs its .env.test to render; check the one setting
       # that keeps zombie health-check helpers from piling up (see compose).
       - name: Test stack containers run with an init process
-        run: test "$(grep -cE '^ {4}init: true$' docker-compose.test.yml)" -eq 2
+        run: |
+          test "$(grep -cE '^ {4}init: true$' docker-compose.test.yml)" -eq 2
 
       # The deploy scripts run on the NAS with no other test coverage.
       - name: Lint the production deploy scripts (shellcheck)
