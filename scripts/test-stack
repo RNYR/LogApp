@@ -67,7 +67,7 @@ export_db() {
 	path=$(docker exec sklad-test-app /usr/local/bin/sklad backup) || die "database snapshot failed"
 	docker cp "sklad-test-app:$path" "$out/sklad.db" >/dev/null || die "copying $path out of sklad-test-app failed"
 	chmod 600 "$out/sklad.db"
-	user=$(sed -n 's/^SKLAD_ADMIN_USERNAME=//p' "$ENVFILE" | tail -n 1 | tr -d '"'"'"'\r')
+	user=$(env_get SKLAD_ADMIN_USERNAME)
 	printf 'source=sklad-test\nadmin_username=%s\nexported_at=%s\n' "${user:-admin}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$out/INFO"
 	chmod 600 "$out/INFO"
 	echo "$out/sklad.db"
@@ -76,22 +76,36 @@ export_db() {
 [ -f "$FILE" ] || die "$FILE not found (run from the Sklad project folder)"
 [ -f "$ENVFILE" ] || die "$ENVFILE missing: cp .env.test.example $ENVFILE and fill it in"
 
-# Export .env.test so the SKLAD_TEST_* keys reach compose's ${...} substitution.
-# (Works with old docker-compose builds that lack --env-file.)
-set -a
-# shellcheck disable=SC1090
-. "./$ENVFILE"
-set +a
+# env_get KEY [FILE] — last value of KEY in an env file, without quotes. The
+# file is never executed: only plain KEY=value lines are read.
+env_get() {
+	sed -n "s/^$1=//p" "${2:-$ENVFILE}" 2>/dev/null | tail -n 1 | tr -d '"'"'"'\r'
+}
 
-[ -n "${SKLAD_ADMIN_PASSWORD:-}" ] || die "set SKLAD_ADMIN_PASSWORD in $ENVFILE"
+# Hand the SKLAD_TEST_* keys that docker-compose.test.yml substitutes to
+# compose through the environment (old docker-compose builds lack --env-file).
+for key in SKLAD_TEST_HOST SKLAD_TEST_HOST_ALT SKLAD_TEST_LAN_IP \
+	SKLAD_TEST_HTTP_PORT SKLAD_TEST_HTTPS_PORT SKLAD_TEST_CADDY_LOG_LEVEL \
+	SKLAD_TEST_VERSION SKLAD_TEST_COMMIT SKLAD_TEST_BUILD_TIME SKLAD_TEST_UID SKLAD_TEST_GID; do
+	val=$(env_get "$key")
+	[ -z "$val" ] || export "$key=$val"
+done
 
-# Refuse ports the live stack uses.
+[ -n "$(env_get SKLAD_ADMIN_PASSWORD)" ] || die "set SKLAD_ADMIN_PASSWORD in $ENVFILE"
+
+# Refuse ports the live stack uses: 80/443 and whatever the live install
+# (<share>/Container/sklad next to this folder) publishes.
+test_http=${SKLAD_TEST_HTTP_PORT:-8081}
+test_https=${SKLAD_TEST_HTTPS_PORT:-8444}
+live_env="$(dirname "$HERE")/sklad/.env"
 live_ports="80 443"
-if [ -f .env ]; then
-	lp=$(sed -n 's/^SKLAD_HTTP_PORT=//p; s/^SKLAD_HTTPS_PORT=//p' .env | tr -d '"'"'"' \r')
-	live_ports="$live_ports $lp"
+if [ -r "$live_env" ]; then
+	live_ports="$live_ports $(env_get SKLAD_HTTP_PORT "$live_env") $(env_get SKLAD_HTTPS_PORT "$live_env")"
 fi
-for p in ${SKLAD_TEST_HTTP_PORT:-8081} ${SKLAD_TEST_HTTPS_PORT:-8444}; do
+for p in "$test_http" "$test_https"; do
+	case "$p" in
+		''|*[!0-9]*) die "invalid port '$p' in $ENVFILE (SKLAD_TEST_HTTP_PORT / SKLAD_TEST_HTTPS_PORT)" ;;
+	esac
 	for q in $live_ports; do
 		[ "$p" != "$q" ] || die "port $p is used by the live stack; pick another SKLAD_TEST_*_PORT in $ENVFILE"
 	done

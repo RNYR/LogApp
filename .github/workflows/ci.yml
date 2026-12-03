@@ -94,7 +94,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          # Node 22 matches the image build (node:22-alpine); package.json asks
+          # Node 22 matches the image build (node:22.x-alpine in the Dockerfile); package.json asks
           # for >= 20.
           node-version: 22
           # `cache: npm` deliberately omitted: setup-node fails the job when the
@@ -274,8 +274,39 @@ jobs:
           test "$(grep -cE '^ {4}init: true$' docker-compose.test.yml)" -eq 2
 
       # The deploy scripts run on the NAS with no other test coverage.
-      - name: Lint the production deploy scripts (shellcheck)
-        run: shellcheck -S warning scripts/sklad-stack scripts/nas-deploy scripts/nas-cutover scripts/make-bundle scripts/push-to-nas
+      - name: Lint the deploy scripts (shellcheck)
+        run: >-
+          shellcheck -S warning scripts/sklad-stack scripts/nas-deploy scripts/nas-cutover
+          scripts/make-bundle scripts/push-to-nas scripts/nas-replace scripts/push-test-to-nas
+          scripts/test-stack
+
+      # nas-replace deletes its target: it must refuse anything but a sklad-test
+      # folder, above all the live install.
+      - name: nas-replace refuses non-test targets
+        run: |
+          base="$RUNNER_TEMP/nr"
+          mkdir -p "$base/in" "$base/Container/sklad" "$base/Container/sklad-test" "$base/l"
+          ln -s ../Container/sklad "$base/l/sklad-test"
+          for t in "$base/Container/sklad" "$base/Container/sklad/" "$base/Container/sklad-test2" \
+                   "$base/Container/sklad-test/../sklad" "$base/l/sklad-test" sklad-test /; do
+            if sh scripts/nas-replace --incoming "$base/in" --target "$t" --no-start 2>"$base/err"; then
+              echo "nas-replace accepted $t"; exit 1
+            fi
+            grep -q "refusing target" "$base/err" || { cat "$base/err"; exit 1; }
+          done
+          test -d "$base/Container/sklad"
+
+      # Our own CA: a lost CA plus a long HSTS max-age would lock browsers out,
+      # so HSTS must stay at 0 unless SKLAD_HSTS_MAX_AGE is set explicitly.
+      - name: HSTS defaults to 0 when SKLAD_HSTS_MAX_AGE is unset
+        run: |
+          cp .env.example .env
+          sed -i '/^SKLAD_HSTS_MAX_AGE=/d' .env
+          hsts=$(docker compose config --format json | jq -r '.services.caddy.environment.SKLAD_HSTS_MAX_AGE')
+          test "$hsts" = 0 || { echo "compose HSTS fallback is $hsts"; exit 1; }
+          for f in deploy/Caddyfile deploy/Caddyfile.byo deploy/Caddyfile.test; do
+            grep -qF '{$SKLAD_HSTS_MAX_AGE:0}' "$f" || { echo "$f: HSTS fallback is not 0"; exit 1; }
+          done
 
       - name: Validate the Avahi service file (XML)
         run: |
@@ -289,20 +320,20 @@ jobs:
         run: |
           docker run --rm \
             -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
-            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            caddy:2.11.9-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
       - name: Caddy validate (deploy/Caddyfile.byo, provided certificates)
         run: |
           docker run --rm \
             -v "$PWD/deploy/Caddyfile.byo:/etc/caddy/Caddyfile:ro" \
             -v "$PWD/.ci-certs:/certs:ro" \
-            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            caddy:2.11.9-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
       - name: Caddy validate (deploy/Caddyfile.test, test stack)
         run: |
           docker run --rm \
             -v "$PWD/deploy/Caddyfile.test:/etc/caddy/Caddyfile:ro" \
-            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            caddy:2.11.9-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
       # UDP is not published, so HTTP/3 must stay off: otherwise Caddy advertises
       # Alt-Svc h3 on port 443, which on the NAS belongs to QTS.
@@ -310,7 +341,7 @@ jobs:
         run: |
           for f in Caddyfile Caddyfile.byo Caddyfile.test; do
             docker run --rm -v "$PWD/deploy/$f:/etc/caddy/Caddyfile:ro" \
-              caddy:2-alpine caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile > "/tmp/$f.json"
+              caddy:2.11.9-alpine caddy adapt --config /etc/caddy/Caddyfile --adapter caddyfile > "/tmp/$f.json"
             python3 - "/tmp/$f.json" "$f" <<'PY'
           import json, sys
           servers = json.load(open(sys.argv[1]))["apps"]["http"]["servers"]

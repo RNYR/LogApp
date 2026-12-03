@@ -35,14 +35,29 @@ done
 die() { echo "nas-replace: $*" >&2; exit 1; }
 [ -n "$INCOMING" ] && [ -d "$INCOMING" ] || die "--incoming folder missing"
 [ -n "$TARGET" ] || die "--target missing"
+# The target folder is deleted and replaced, so only ever accept a TEST folder:
+# an absolute path whose last component is exactly "sklad-test". A typo such as
+# .../Container/sklad (the LIVE install) must never get this far.
+while [ "$TARGET" != / ] && [ "${TARGET%/}" != "$TARGET" ]; do TARGET=${TARGET%/}; done
 case "$TARGET" in
-	*sklad*) ;;
-	*) die "refusing target '$TARGET': path must contain 'sklad'" ;;
+	/*) ;;
+	*) die "refusing target '$TARGET': must be an absolute path ending in /sklad-test" ;;
 esac
-[ "$TARGET" != "/" ] || die "refusing target /"
+case "$TARGET" in
+	*/../*|*/..|*/./*|*/.) die "refusing target '$TARGET': no . or .. components allowed" ;;
+esac
+[ "$(basename "$TARGET")" = sklad-test ] ||
+	die "refusing target '$TARGET': the folder name must be exactly 'sklad-test' (this script deletes the target; the live install 'sklad' is never a valid target)"
+# Also check where the path really leads (a symlink to the live folder).
+if [ -d "$TARGET" ]; then
+	real=$(cd -P "$TARGET" && pwd -P) || die "cannot resolve '$TARGET'"
+	[ "$(basename "$real")" = sklad-test ] ||
+		die "refusing target '$TARGET': it resolves to '$real', which is not a sklad-test folder"
+	if [ -f "$real/.env" ] && [ ! -f "$real/.env.test" ]; then
+		die "refusing target '$TARGET': it holds a live .env and no .env.test (is this the live install?)"
+	fi
+fi
 
-# Docker / compose locations on QNAP Container Station (non-login SSH shells
-# do not always have them on PATH).
 # Docker / Compose on QNAP Container Station. /share is a RAM disk rebuilt at
 # boot, so a symlink such as /share/Container/bin does not survive a reboot:
 # look in the Container Station package itself as well.

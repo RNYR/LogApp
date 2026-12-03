@@ -67,7 +67,7 @@ http://{$SKLAD_LAN_IP:127.0.0.1} {
 	tls /certs/sklad.crt /certs/sklad.key
 
 	header {
-		Strict-Transport-Security "max-age={$SKLAD_HSTS_MAX_AGE:31536000}; includeSubDomains"
+		Strict-Transport-Security "max-age={$SKLAD_HSTS_MAX_AGE:0}; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"

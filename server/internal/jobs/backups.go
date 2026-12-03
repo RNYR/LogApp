@@ -10,12 +10,35 @@ type BackupStore interface {
 	BackupDB(context.Context) (string, error)
 }
 
-// StartBackups makes a consistent SQLite backup at startup and after each interval.
-// Failed attempts retry after one minute. Cancellation interrupts an active backup.
+// latestBackup is optionally implemented by the store. When the newest backup
+// is younger than the interval, the first backup waits for the remainder:
+// otherwise a crash-restart loop would replace weeks of daily backups (only
+// DefaultDBBackupRetention are kept) with copies of the current state.
+type latestBackup interface {
+	LatestBackupAt() time.Time
+}
+
+// StartBackups makes a consistent SQLite backup at startup (unless a recent one
+// exists) and after each interval. Failed attempts retry after one minute.
+// Cancellation interrupts an active backup.
 func StartBackups(ctx context.Context, st BackupStore, log *slog.Logger, interval time.Duration) {
 	runBackups(ctx, st, log, interval, time.Minute)
 }
 func runBackups(ctx context.Context, st BackupStore, log *slog.Logger, interval, retry time.Duration) {
+	if lb, ok := st.(latestBackup); ok {
+		if last := lb.LatestBackupAt(); !last.IsZero() {
+			if wait := interval - time.Since(last); wait > 0 {
+				log.Info("recent database backup found; next backup scheduled", "last_backup", last, "next_backup_in", wait.Round(time.Second))
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+		}
+	}
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		path, err := st.BackupDB(attempt)

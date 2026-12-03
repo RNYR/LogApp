@@ -145,10 +145,40 @@ func (s *Store) DB() *sql.DB {
 	return s.db
 }
 
-// Health returns a checker suitable for api.Options.Health: it reports whether
-// SQLite answers a ping within the caller's timeout.
+// minFreeBytes is the free space below which the health check reports the
+// store as degraded: SQLite needs room for the WAL, backups and VACUUM INTO.
+const minFreeBytes = 64 << 20
+
+// Health returns a checker suitable for api.Options.Health. A ping alone stays
+// green on a full or read-only disk while every save fails, so it also runs a
+// query, creates and removes a file in the data directory and checks the free
+// space there.
 func (s *Store) Health() func(ctx context.Context) error {
-	return s.db.PingContext
+	return func(ctx context.Context) error {
+		var one int
+		if err := s.db.QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
+			return fmt.Errorf("store: query: %w", err)
+		}
+		dir := s.dataDir
+		if dir == "" {
+			return nil
+		}
+		probe, err := os.CreateTemp(dir, ".health_*")
+		if err != nil {
+			return fmt.Errorf("store: data directory not writable: %w", err)
+		}
+		name := probe.Name()
+		_, werr := probe.Write([]byte("ok"))
+		cerr := probe.Close()
+		_ = os.Remove(name)
+		if werr != nil || cerr != nil {
+			return fmt.Errorf("store: data directory not writable: %w", errors.Join(werr, cerr))
+		}
+		if free, ok := freeBytes(dir); ok && free < minFreeBytes {
+			return fmt.Errorf("store: only %d MB free in the data directory", free>>20)
+		}
+		return nil
+	}
 }
 
 // Ping verifies connectivity directly (used by tests and the health endpoint).
@@ -319,7 +349,32 @@ func (s *Store) BackupDB(ctx context.Context) (string, error) {
 	}
 
 	pruneFiles(dir, "sklad_*.db", DefaultDBBackupRetention)
+	removeStalePending(dir, s.now())
 	return dst, nil
+}
+
+// removeStalePending deletes staging files that a killed process left behind.
+// A running VACUUM INTO never takes an hour, so older .pending files are dead.
+func removeStalePending(dir string, now time.Time) {
+	matches, _ := filepath.Glob(filepath.Join(dir, "sklad_*.pending"))
+	for _, match := range matches {
+		if info, err := os.Stat(match); err == nil && now.Sub(info.ModTime()) > time.Hour {
+			_ = os.Remove(match)
+		}
+	}
+}
+
+// LatestBackupAt returns the modification time of the newest completed
+// database backup, or the zero time when there is none.
+func (s *Store) LatestBackupAt() time.Time {
+	matches, _ := filepath.Glob(filepath.Join(s.dataDir, "backups", "sklad_*.db"))
+	var latest time.Time
+	for _, match := range matches {
+		if info, err := os.Stat(match); err == nil && info.ModTime().After(latest) {
+			latest = info.ModTime()
+		}
+	}
+	return latest
 }
 
 // Snapshot writes a human-readable JSON dump of the durable tables (items,

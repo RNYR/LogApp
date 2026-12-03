@@ -9,7 +9,7 @@ Background and the commands behind each step: [DEPLOY-QNAP.md](DEPLOY-QNAP.md).
 The Sklad test stack (`sklad-test`) is not touched by any step here.
 
 Placeholders: `<nas-ip>` = the NAS address, `<user>` = your NAS SSH account,
-`<tag>` = the release, e.g. `2.0.10`.
+`<tag>` = the release, e.g. `2.0.11`.
 
 ## 1. Before the day
 
@@ -37,7 +37,7 @@ This is a first install, so the push only copies the files to
 `/share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad`. On the NAS:
 
 ```sh
-export PATH=/share/CACHEDEV1_DATA/.qpkg/container-station/bin:$PATH
+export PATH=/share/CACHEDEV1_DATA/.qpkg/container-station/bin:/share/CACHEDEV1_DATA/.qpkg/container-station/usr/local/lib/docker/cli-plugins:$PATH
 cd /share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad
 cp .env.example .env && chmod 600 .env
 vi .env
@@ -47,6 +47,7 @@ In `.env` set:
 
 | Key | Value |
 |---|---|
+| `SKLAD_ADMIN_USERNAME` | `pekat` — the existing Admin. **Never leave it out or change it**: with another name (default `admin`) the server seeds a second Admin and `pekat` cannot sign in |
 | `SKLAD_ADMIN_PASSWORD` | temporary password, **12+ characters** (changed on first login) |
 | `SKLAD_LAN_IP` | `<nas-ip>` |
 | `SKLAD_IMAGE_TAG` | `<tag>` |
@@ -93,7 +94,8 @@ stopped but intact. Fix the cause and run `go` again, or go back with
 ## 4. Verify (old app still installed)
 
 - [ ] `https://<nas-ip>` opens (accept the warning until the CA is trusted).
-- [ ] Sign in as `admin` with the `.env` password; change it when asked.
+- [ ] Sign in as the `SKLAD_ADMIN_USERNAME` user (`pekat` on the live NAS) with
+      the `.env` password; change it when asked.
 - [ ] Item count and a few items (IDs, status, dates, notes) match the old app.
 - [ ] Manage options: equipment types and statuses are there; add personnel.
 - [ ] Trust the CA on one phone ([TLS-CAMERA.md](TLS-CAMERA.md)); scan a label;
@@ -141,6 +143,7 @@ It refuses while Sklad is unhealthy or before `go` has made the archive. After
 Only from the archive, with Sklad stopped:
 
 ```sh
+export PATH=/share/CACHEDEV1_DATA/.qpkg/container-station/bin:/share/CACHEDEV1_DATA/.qpkg/container-station/usr/local/lib/docker/cli-plugins:$PATH
 cd /share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad && ./scripts/sklad-stack down
 tar -xzf /share/CACHEDEV1_DATA/Feasibility_NAS/Backup/sklad/legacy-equipment-log-<time>.tar.gz -C /
 cd <legacy folder shown by status> && docker-compose up -d --build

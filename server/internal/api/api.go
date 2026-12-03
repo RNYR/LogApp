@@ -77,6 +77,8 @@ type API struct {
 	now       func() time.Time
 	scheduler OverdueRunner
 	rentals   RentalAnnouncer
+	// writeLimiter caps anonymous rental saves per client (see ratelimit.go).
+	writeLimiter *writeLimiter
 }
 
 // New builds an API instance. Config is required; a nil logger is replaced by a
@@ -107,18 +109,19 @@ func New(opts Options) *API {
 		now = time.Now
 	}
 	a := &API{
-		cfg:       opts.Config,
-		log:       log,
-		assets:    opts.Assets,
-		built:     opts.AssetsBuilt,
-		health:    opts.Health,
-		version:   version,
-		auth:      opts.Auth,
-		audit:     opts.Audit,
-		db:        opts.DB,
-		now:       now,
-		scheduler: opts.Scheduler,
-		rentals:   opts.Rentals,
+		cfg:          opts.Config,
+		log:          log,
+		assets:       opts.Assets,
+		built:        opts.AssetsBuilt,
+		health:       opts.Health,
+		version:      version,
+		auth:         opts.Auth,
+		audit:        opts.Audit,
+		db:           opts.DB,
+		now:          now,
+		scheduler:    opts.Scheduler,
+		rentals:      opts.Rentals,
+		writeLimiter: newWriteLimiter(publicWriteLimit, publicWriteWindow),
 	}
 	return a
 }
@@ -197,8 +200,8 @@ func (a *API) mountPublicDomainRoutes(r chi.Router) {
 		read.Get("/items/{itemId}", a.handleGetItem)
 		read.Post("/items/resolve", a.handleResolveItems)
 		read.Get("/personnel", a.handleListPersonnel)
-		read.With(a.rentalWriteGuard).Patch("/items/{itemId}", a.handlePatchItem)
-		read.With(a.rentalWriteGuard).Post("/items/bulk", a.handleBulkUpdate)
+		read.With(a.publicWriteLimit, a.rentalWriteGuard).Patch("/items/{itemId}", a.handlePatchItem)
+		read.With(a.publicWriteLimit, a.rentalWriteGuard).Post("/items/bulk", a.handleBulkUpdate)
 	})
 }
 

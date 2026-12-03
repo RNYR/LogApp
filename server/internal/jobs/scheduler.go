@@ -119,6 +119,9 @@ type Scheduler struct {
 	mu             sync.Mutex
 	lastRunDate    string
 	lastRunEnabled bool
+	// retryAt is set when today's scheduled run failed (Discord down, network
+	// error): the loop tries again from that time instead of waiting a day.
+	retryAt time.Time
 }
 
 // New validates the options and builds a scheduler.
@@ -248,14 +251,23 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}
 }
 
+// dailyRetryDelay spaces out retries of a failed scheduled overdue check.
+const dailyRetryDelay = 15 * time.Minute
+
 // runDaily performs the scheduled check, logging its outcome.
 func (s *Scheduler) runDaily(ctx context.Context) {
 	result, err := s.Run(ctx, notify.KindOverdueDaily)
+	if err != nil && ctx.Err() == nil {
+		// Let tickDue pick today's run up again; per-day dedupe keeps items
+		// that were already reported from being sent twice.
+		s.lastRunEnabled = false
+		s.retryAt = s.now().Add(dailyRetryDelay)
+	}
 	switch {
 	case errors.Is(err, ErrRunInProgress):
-		s.log.Debug("overdue check skipped: another run is in progress")
+		s.log.Debug("overdue check skipped: another run is in progress; retrying", "retry_after", dailyRetryDelay)
 	case err != nil:
-		s.log.Error("overdue check failed", "error", err)
+		s.log.Error("overdue check failed; retrying", "error", err, "retry_after", dailyRetryDelay)
 	default:
 		s.log.Info("overdue check completed",
 			"due", result.DueCount,
@@ -298,6 +310,9 @@ func (s *Scheduler) tickDue(ctx context.Context) bool {
 		return false
 	}
 	if s.lastRunDate == today && s.lastRunEnabled {
+		return false
+	}
+	if s.lastRunDate == today && now.Before(s.retryAt) {
 		return false
 	}
 
@@ -654,6 +669,10 @@ func (s *Scheduler) reserveDelivery(ctx context.Context, webhook string, trigger
 // completeDelivery records the outcome of a send attempt, preserving the asset
 // tags the per-item dedupe depends on.
 func (s *Scheduler) completeDelivery(ctx context.Context, id int64, status string, payload deliveryPayload, sendErr error) {
+	// Record the outcome even when the caller's context was cancelled while
+	// Discord answered; otherwise the row would stay pending forever.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		s.log.Warn("cannot encode delivery outcome", "error", err)

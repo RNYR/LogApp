@@ -631,6 +631,10 @@ func (s *Service) ListUsers(ctx context.Context) ([]*User, error) {
 	return users, rows.Err()
 }
 
+// MinPasswordLen is the shortest password accepted for new users and password
+// changes; it matches the rule for the seeded admin and reset-admin.
+const MinPasswordLen = 12
+
 // CreateUser inserts a new user.
 func (s *Service) CreateUser(ctx context.Context, username, displayName, email, password string, role Role, actor *User) (*User, error) {
 	role, err := ParseRole(string(role))
@@ -640,8 +644,8 @@ func (s *Service) CreateUser(ctx context.Context, username, displayName, email, 
 	if strings.TrimSpace(username) == "" {
 		return nil, ErrUsernameTaken // reuse: empty username is treated as taken
 	}
-	if len(password) < 8 {
-		return nil, fmt.Errorf("%w: password must be at least 8 characters", ErrValidation)
+	if len(password) < MinPasswordLen {
+		return nil, fmt.Errorf("%w: password must be at least %d characters", ErrValidation, MinPasswordLen)
 	}
 	hash, err := HashPassword(password)
 	if err != nil {
@@ -859,8 +863,8 @@ func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		s.http.DecodeError(w, r, err)
 		return
 	}
-	if len(req.NewPassword) < 8 {
-		s.http.WriteError(w, r, http.StatusBadRequest, CodeValidationFailed, "new password must be at least 8 characters")
+	if len(req.NewPassword) < MinPasswordLen {
+		s.http.WriteError(w, r, http.StatusBadRequest, CodeValidationFailed, fmt.Sprintf("new password must be at least %d characters", MinPasswordLen))
 		return
 	}
 	if err := s.ChangePassword(r.Context(), u.ID, sessionTokenFrom(r, s.sess), req.CurrentPassword, req.NewPassword); err != nil {

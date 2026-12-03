@@ -1,9 +1,14 @@
 # =============================================================================
 # Sklad — container image
 #
-#   Stage 1  node:22-alpine    build the SPA  (web/dist)
-#   Stage 2  golang:1.26.9-alpine build the server statically (CGO_ENABLED=0)
-#   Stage 3  alpine:3.21       run it as a non-root user with a healthcheck
+#   Stage 1  node:22.23.5-alpine3.23    build the SPA  (web/dist)
+#   Stage 2  golang:1.26.9-alpine3.23   build the server statically (CGO_ENABLED=0)
+#   Stage 3  alpine:3.21.10             run it as a non-root user with a healthcheck
+#
+# Base images are pinned to exact versions so a rebuild on the NAS produces the
+# same image as CI. Go stays on the version CI tests with (setup-go in
+# .github/workflows/ci.yml); bump both together. Network steps (npm ci, go mod
+# download) are retried: one NAS build failed on a proxy.golang.org timeout.
 #
 # The container is meant to sit behind the Caddy edge (see docker-compose.yml):
 # it listens on plain HTTP on :8080, keeps its state in the /data volume, and
@@ -25,7 +30,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1 — single-page application
 # -----------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM node:22-alpine AS web
+FROM --platform=$BUILDPLATFORM node:22.23.5-alpine3.23 AS web
 
 WORKDIR /src/web
 
@@ -36,11 +41,17 @@ COPY web/ ./
 RUN set -eux; \
     if [ -f package.json ]; then \
         if [ -f package-lock.json ]; then \
-            npm ci --no-audit --no-fund; \
+            install="npm ci --no-audit --no-fund"; \
         else \
             echo "note: web/package-lock.json is absent - falling back to npm install"; \
-            npm install --no-audit --no-fund; \
+            install="npm install --no-audit --no-fund"; \
         fi; \
+        for i in 1 2 3; do \
+            $install && break; \
+            [ "$i" -lt 3 ] || exit 1; \
+            echo "note: npm install failed (attempt $i/3), retrying in 10s"; \
+            sleep 10; \
+        done; \
         npm run build; \
         test -f dist/index.html; \
     else \
@@ -52,7 +63,7 @@ RUN set -eux; \
 # -----------------------------------------------------------------------------
 # Stage 2 — server
 # -----------------------------------------------------------------------------
-FROM golang:1.26.9-alpine AS build
+FROM golang:1.26.9-alpine3.23 AS build
 
 ARG VERSION=dev
 ARG COMMIT=none
@@ -62,7 +73,12 @@ WORKDIR /src
 
 # Dependencies first so source edits do not invalidate the module download.
 COPY go.mod go.sum ./
-RUN go mod download
+RUN for i in 1 2 3; do \
+        go mod download && exit 0; \
+        echo "note: go mod download failed (attempt $i/3), retrying in 10s"; \
+        sleep 10; \
+    done; \
+    exit 1
 
 COPY server/ ./server/
 COPY web/embed.go ./web/
@@ -86,7 +102,7 @@ RUN go version -m /out/sklad | sed -n '1,6p'
 # -----------------------------------------------------------------------------
 # Stage 3 — runtime
 # -----------------------------------------------------------------------------
-FROM alpine:3.21 AS runtime
+FROM alpine:3.21.10 AS runtime
 
 LABEL org.opencontainers.image.title="Sklad" \
       org.opencontainers.image.description="Equipment inventory & lending (server + embedded SPA)" \

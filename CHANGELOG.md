@@ -5,6 +5,76 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.11] - 2026-12-03
+
+Fixes from the outside review of 2026-12-02.
+
+### Fixed
+
+- **"Apply to all" could erase notes and dates.** Typing into Note or a date
+  and deleting it again sent an empty value, which cleared that field on every
+  selected item. In apply-to-all mode an empty field now means "keep current".
+  Individual edits still clear a field you empty on purpose.
+- **Return date before the sent date was accepted.** The server and the rental
+  form now reject it whenever a save sets a date. Older rows with inverted
+  dates stay editable in other fields.
+- **Refresh in the rental form threw away typed input** (the way out of a
+  "changed by someone else" conflict). It now keeps the shared fields and the
+  per-item drafts of items that are still selected.
+- **Typed IDs:** only `PV` codes are completed (`pv5`, `PV-0005` → `PV-005`);
+  other codes such as `CAM1` are no longer rewritten.
+- **Health check** only pinged SQLite. It now also runs a query, writes a file
+  in the data directory and reports less than 64 MB free as unhealthy.
+- **Backups at every start:** a restart loop replaced the 50 kept daily
+  backups with copies of the current state. A start now skips the backup when
+  one younger than the interval exists. Leftover `.pending` files from a killed
+  backup are removed after an hour.
+- **A failed daily overdue report was lost for the day.** It is retried every
+  15 minutes; per-item dedupe prevents duplicates.
+- **Rental alerts:** new entries created already out (status other than
+  Feasibility) are announced; the delivery outcome is recorded even if the
+  request ended meanwhile (no rows stuck in "pending").
+- **Discord markdown:** item names, notes, renters, types and statuses are
+  escaped, so text such as `[Return form](https://…)` cannot post a disguised
+  link.
+- **Anonymous rental saves are rate-limited** (120 per 10 minutes per client;
+  HTTP 429 with Retry-After). Signed-in users are not limited.
+- **Passwords:** new users and password changes need 12+ characters, like the
+  seeded admin.
+- **HSTS fallback is 0.** A missing `SKLAD_HSTS_MAX_AGE` used to mean one year,
+  which with the private CA could lock browsers out after a CA loss.
+- **Test-stack safety:** `nas-replace` and `push-test-to-nas` only accept an
+  absolute path whose last folder is `sklad-test` (a typo could have deleted
+  the live folder). `test-stack` no longer executes `.env.test` as a script
+  and checks its ports against the right files.
+- **Docs:** `SKLAD_ADMIN_USERNAME` (`pekat` on the live NAS) is in
+  DEPLOY-QNAP §2 and the CUTOVER table; the emergency rollback and PATH lines
+  find Container Station's `docker-compose`.
+
+### Added
+
+- `sklad-stack backup` also saves `.env` (mode 600) and the Caddyfile in use.
+- `sklad-stack restore-db` prints where its safety backup went.
+- `sklad-stack schedule` / `unschedule` (as root): nightly backup at 02:30
+  and a health check every 5 minutes in QNAP's persistent crontab.
+- `sklad-stack check [--quiet]`: exits 1 when a container is down or
+  unhealthy or the data disk is low (`SKLAD_MIN_FREE_MB`, default 1024); with
+  the new optional `.env` key `SKLAD_ALERT_WEBHOOK_URL` it posts once to
+  Discord when a problem starts and once when it is over.
+- `sklad-stack prune`: removes old sklad images (keeps the current, the
+  rollback image and `SKLAD_KEEP_IMAGES`, default 3, others), dangling images
+  and build cache older than a week. `nas-deploy` runs it after a healthy
+  deploy.
+
+### Changed
+
+- Base images pinned (`node:22.23.5-alpine3.23`, `golang:1.26.9-alpine3.23`,
+  `alpine:3.21.10`, `caddy:2.11.9-alpine`); `npm ci` and `go mod download`
+  retry up to three times.
+- `react-router-dom` 7.18 (fixes a high-severity ReDoS and open-redirect
+  advisories), `i18next` 26.7 and `react-i18next` 17.1; `npm audit` of the
+  shipped dependencies is clean.
+
 ## [2.0.10] - 2026-12-02
 
 ### Fixed

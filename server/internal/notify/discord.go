@@ -351,7 +351,7 @@ func itemEmbed(item Item, l labels, appURL string) embed {
 
 	rendered := embed{
 		Title:       clamp(item.AssetTag, MaxEmbedTitleLen),
-		Description: clamp(item.Name, MaxEmbedDescription),
+		Description: clamp(escapeMarkdown(item.Name), MaxEmbedDescription),
 		Color:       accent,
 		Timestamp:   "",
 	}
@@ -375,16 +375,16 @@ func itemEmbed(item Item, l labels, appURL string) embed {
 	if previous := strings.TrimSpace(item.PreviousStatus); previous != "" && !strings.EqualFold(previous, status) {
 		status = previous + " → " + status
 	}
-	addField(l.FieldType, item.Type, true)
-	addField(l.FieldStatus, status, true)
-	addField(l.FieldRenter, item.Renter, true)
-	addField(l.FieldSN, item.SN, true)
+	addField(l.FieldType, escapeMarkdown(item.Type), true)
+	addField(l.FieldStatus, escapeMarkdown(status), true)
+	addField(l.FieldRenter, escapeMarkdown(item.Renter), true)
+	addField(l.FieldSN, escapeMarkdown(item.SN), true)
 	addField(l.FieldSent, item.SentDate, true)
 	addField(l.FieldReturn, item.ReturnDate, true)
 	if item.DaysOverdue > 0 {
 		addField(l.FieldReturn, fmt.Sprintf(l.DaysOverdue, item.DaysOverdue), true)
 	}
-	addField(l.FieldNote, item.Note, false)
+	addField(l.FieldNote, escapeMarkdown(item.Note), false)
 
 	return trimEmbed(rendered)
 }
@@ -654,6 +654,20 @@ func clamp(value string, max int) string {
 		return string(runes[:1])
 	}
 	return strings.TrimSpace(string(runes[:max-1])) + "…"
+}
+
+// markdownEscaper backslash-escapes the characters Discord treats as markdown.
+// Item names, notes and renters come from editors and, in rental mode, from
+// anonymous users: unescaped, "[Return form](https://evil.example)" would post
+// as a disguised link in the team channel.
+var markdownEscaper = strings.NewReplacer(
+	`\`, `\\`, "*", `\*`, "_", `\_`, "~", `\~`, "`", "\\`", "|", `\|`,
+	"[", `\[`, "]", `\]`, "(", `\(`, ")", `\)`, "<", `\<`, ">", `\>`, "#", `\#`,
+)
+
+// escapeMarkdown makes user-entered text render literally in an embed.
+func escapeMarkdown(value string) string {
+	return markdownEscaper.Replace(value)
 }
 
 // sanitize drops control characters other than newline and tab, which would

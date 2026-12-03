@@ -37,7 +37,20 @@ done
 SRC=sklad-test
 [ -n "$HOST" ] || { echo "usage: $0 <user@nas-ip> [--keep-data] [--no-start] [--target DIR]" >&2; exit 1; }
 [ -f "$SRC/docker-compose.test.yml" ] || { echo "$SRC/ not found: run ./scripts/make-test-bundle first" >&2; exit 1; }
-case "$TARGET" in */) TARGET=${TARGET%/} ;; esac
+while [ "$TARGET" != / ] && [ "${TARGET%/}" != "$TARGET" ]; do TARGET=${TARGET%/}; done
+# nas-replace deletes the target folder: accept only an absolute path to a TEST
+# folder (last component exactly "sklad-test"), never the live install "sklad".
+case "$TARGET" in
+	/*) ;;
+	*) echo "refusing --target '$TARGET': must be an absolute path ending in /sklad-test" >&2; exit 1 ;;
+esac
+case "$TARGET" in
+	*/../*|*/..|*/./*|*/.) echo "refusing --target '$TARGET': no . or .. components allowed" >&2; exit 1 ;;
+esac
+if [ "$(basename "$TARGET")" != sklad-test ]; then
+	echo "refusing --target '$TARGET': the folder name must be exactly 'sklad-test' (it is deleted and replaced; the live install 'sklad' is never a valid target)" >&2
+	exit 1
+fi
 INCOMING="$(dirname "$TARGET")/.$(basename "$TARGET")-incoming"
 
 # Reuse one authenticated connection for all steps.

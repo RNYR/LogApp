@@ -14,8 +14,19 @@
 #   ./scripts/sklad-stack restart         restart both containers
 #   ./scripts/sklad-stack down            stop and remove the containers
 #                                         (data, CA and images are kept)
-#   ./scripts/sklad-stack backup [DIR]    database + CA copy into DIR/<time>/
-#                                         (default <share>/Backup/sklad)
+#   ./scripts/sklad-stack backup [DIR]    database + CA + .env + Caddyfile copy
+#                                         into DIR/<time>/ (default
+#                                         <share>/Backup/sklad)
+#   ./scripts/sklad-stack check [--quiet] containers healthy + free disk; posts a
+#                                         Discord alert (SKLAD_ALERT_WEBHOOK_URL)
+#                                         once per outage and once on recovery
+#   ./scripts/sklad-stack schedule [DIR]  (as admin) nightly backup at 02:30 and a
+#                                         check every 5 min in /etc/config/crontab
+#   ./scripts/sklad-stack unschedule      remove those crontab lines again
+#   ./scripts/sklad-stack prune           remove old sklad:* images (keeps the
+#                                         current, the rollback one and the
+#                                         SKLAD_KEEP_IMAGES=3 newest others),
+#                                         dangling images and old build cache
 #   ./scripts/sklad-stack restore-db FILE replace the database with a backup or
 #                                         a test-stack export (backs up first)
 #   ./scripts/sklad-stack restore-ca FILE replace the Caddy CA with a backup
@@ -42,6 +53,14 @@ HISTORY="$(dirname "$HERE")/.sklad-deploy-history"
 # <share>/Container/sklad → <share>/Backup/sklad.
 DEFAULT_BACKUP_ROOT="$(dirname "$(dirname "$HERE")")/Backup/sklad"
 BACKUP_KEEP=${SKLAD_BACKUP_KEEP:-30}
+# check: remembers an ongoing outage next to the deploy history, so it survives
+# deployments (the release folder itself is replaced each time).
+ALERT_STATE="$(dirname "$HERE")/.sklad-alert-state"
+MIN_FREE_MB=${SKLAD_MIN_FREE_MB:-1024}
+KEEP_IMAGES=${SKLAD_KEEP_IMAGES:-3}
+# QNAP's persistent crontab (/etc/crontab itself is rebuilt at boot).
+CRONTAB=/etc/config/crontab
+CRON_MARK="# sklad-stack schedule"
 
 # Docker / Compose on QNAP Container Station. /share is a RAM disk rebuilt at
 # boot, so a symlink such as /share/Container/bin does not survive a reboot:
@@ -99,6 +118,15 @@ image_tag() {
 
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" = true ]; }
 
+# owner_fix PATH... — when run as root (the crontab), hand the files to the
+# owner of the install folder so later runs as the NAS user can rotate them.
+owner_fix() {
+	[ "$(id -u)" = 0 ] || return 0
+	owner=$(stat -c %u:%g "$HERE" 2>/dev/null) || return 0
+	[ "$owner" != 0:0 ] || return 0
+	chown -R "$owner" "$@" 2>/dev/null || true
+}
+
 # wait_healthy — wait up to ~3 minutes for both containers to report healthy.
 # Fails early when a container is marked unhealthy or keeps restarting.
 wait_healthy() {
@@ -151,7 +179,7 @@ preflight() {
 		warn "image sklad:$tag is not built yet (deploy with scripts/push-to-nas, or set SKLAD_IMAGE_TAG)"
 	fi
 	hsts=$(env_get SKLAD_HSTS_MAX_AGE)
-	[ "${hsts:-31536000}" = 0 ] || echo "   note: SKLAD_HSTS_MAX_AGE=${hsts:-31536000}; keep 0 until every device trusts the CA"
+	[ "${hsts:-0}" = 0 ] || echo "   note: SKLAD_HSTS_MAX_AGE=$hsts; keep 0 until every device trusts the CA"
 	http=$(env_get SKLAD_HTTP_PORT); https=$(env_get SKLAD_HTTPS_PORT)
 	for p in "${http:-80}" "${https:-443}"; do
 		owner=$(docker ps --format '{{.Names}} {{.Ports}}' | grep -E "[:.]${p}->" | grep -v "^$CADDY " | cut -d' ' -f1 | head -n 1 || true)
@@ -188,12 +216,27 @@ backup() {
 	else
 		echo "   ! $CADDY is not running: CA not backed up"
 	fi
-	printf 'image=sklad:%s\nsource=%s\n' "$(image_tag)" "$path" >"$out/INFO"
+	# The configuration too: a lost .env (admin name, ports, image tag) has to be
+	# rebuilt by hand otherwise. It holds the seed password: mode 600.
+	if [ -f "$ENVFILE" ]; then
+		cp "$ENVFILE" "$out/.env" && chmod 600 "$out/.env"
+	else
+		echo "   ! $ENVFILE not found: not backed up"
+	fi
+	caddyfile=$(env_get CADDYFILE)
+	caddyfile=${caddyfile:-./deploy/Caddyfile}
+	if [ -f "$caddyfile" ]; then
+		cp "$caddyfile" "$out/Caddyfile"
+	else
+		echo "   ! $caddyfile (CADDYFILE) not found: not backed up"
+	fi
+	printf 'image=sklad:%s\nsource=%s\ncaddyfile=%s\n' "$(image_tag)" "$path" "$caddyfile" >"$out/INFO"
 	chmod 600 "$out"/*
+	owner_fix "$out"
 	echo "$out"
 	# Keep the newest $BACKUP_KEEP backup folders in $root.
 	ls -1d "$root"/[0-9]*T[0-9]*Z 2>/dev/null | sort -r | awk -v keep="$BACKUP_KEEP" 'NR > keep' |
-		while read -r old; do rm -rf "$old"; done
+		while read -r old; do rm -rf "$old" || echo "   ! could not remove old backup $old" >&2; done
 }
 
 restore_db() {
@@ -213,9 +256,13 @@ restore_db() {
 	echo "A backup is taken first; the current files are also kept in the volume"
 	echo "under /data/pre-restore-<time>/."
 	confirm restore
+	safety="none (sklad-app was not running)"
 	if running "$APP"; then
 		note "Backing up the current live database first"
-		backup >/dev/null || die "backup failed; nothing was changed"
+		saved=$(backup) || die "backup failed; nothing was changed"
+		printf '%s\n' "$saved" | sed '$d'
+		safety=$(printf '%s\n' "$saved" | tail -n 1)
+		note "safety backup of the current database: $safety"
 	fi
 	compose stop app
 	ts=$(date -u +%Y%m%dT%H%M%SZ)
@@ -233,6 +280,7 @@ restore_db() {
 	compose start app
 	wait_healthy
 	note "database restored from $src"
+	note "the database it replaced is in $safety (and /data/pre-restore-$ts in the volume)"
 }
 
 restore_ca() {
@@ -242,7 +290,7 @@ restore_ca() {
 	confirm restore
 	compose stop caddy
 	ts=$(date -u +%Y%m%dT%H%M%SZ)
-	docker run --rm -i -v "$CA_VOLUME:/data" caddy:2-alpine sh -c "
+	docker run --rm -i -v "$CA_VOLUME:/data" caddy:2.11.9-alpine sh -c "
 		set -e
 		mkdir -p /data/caddy
 		[ ! -e /data/caddy/pki ] || mv /data/caddy/pki /data/caddy/pki.before-restore-$ts
@@ -251,6 +299,135 @@ restore_ca() {
 	compose start caddy
 	wait_healthy
 	note "CA restored from $src"
+}
+
+# discord_post MESSAGE — post MESSAGE to SKLAD_ALERT_WEBHOOK_URL. Fails when
+# no URL is configured or the post fails.
+discord_post() {
+	url=$(env_get SKLAD_ALERT_WEBHOOK_URL)
+	[ -n "$url" ] || return 1
+	command -v curl >/dev/null 2>&1 || { echo "sklad-stack: curl not found; cannot post the alert" >&2; return 1; }
+	# JSON string: drop quotes/backslashes, turn line breaks into \n.
+	body=$(printf '%s' "$1" | tr -d '\\"\r' | awk 'BEGIN { ORS = "" } { if (NR > 1) print "\\n"; print }')
+	# The URL (it contains the webhook token) goes in via stdin, not argv.
+	printf 'url = "%s"\n' "$url" | curl -K - -fsS --max-time 20 \
+		-H 'Content-Type: application/json' \
+		--data "{\"content\":\"$body\",\"allowed_mentions\":{\"parse\":[]}}" >/dev/null
+}
+
+# data_dir — the data volume's folder on the host, or the nearest parent df can
+# read (the Docker volume folder itself is usually root-only).
+data_dir() {
+	d=$(docker volume inspect -f '{{.Mountpoint}}' "$DATA_VOLUME" 2>/dev/null || true)
+	[ -n "$d" ] || d=$HERE
+	while [ "$d" != / ] && ! df -Pk "$d" >/dev/null 2>&1; do d=$(dirname "$d"); done
+	echo "$d"
+}
+
+# check [--quiet] — exit 1 when a container is not running/healthy or the data
+# disk has less than SKLAD_MIN_FREE_MB (1024) MB free. With
+# SKLAD_ALERT_WEBHOOK_URL in .env, posts once when a problem starts and once
+# when it is gone. --quiet prints only problems and changes (for cron).
+check() {
+	quiet=0
+	[ "${1:-}" != --quiet ] || quiet=1
+	problems=
+	for c in "$APP" "$CADDY"; do
+		st=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null || echo "missing")
+		case "$st" in
+			"running healthy"|"running starting"|"running none") ;;
+			*) problems="$problems
+- $c: $st" ;;
+		esac
+		[ $quiet = 1 ] || echo "   $c: $st"
+	done
+	dir=$(data_dir)
+	mb=$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }')
+	if [ -n "$mb" ]; then
+		[ $quiet = 1 ] || echo "   free space for $dir: $mb MB"
+		[ "$mb" -ge "$MIN_FREE_MB" ] || problems="$problems
+- only $mb MB free on the data disk ($dir)"
+	fi
+	now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	host=$(hostname 2>/dev/null || echo NAS)
+	url=$(env_get SKLAD_ALERT_WEBHOOK_URL)
+	if [ -n "$problems" ]; then
+		echo "$now sklad-stack check: PROBLEM$problems"
+		if [ -n "$url" ] && [ ! -f "$ALERT_STATE" ]; then
+			if discord_post ":warning: Sklad on $host needs attention ($now):$problems
+On the NAS: cd $HERE && ./scripts/sklad-stack ps"; then
+				echo "$now" >"$ALERT_STATE" 2>/dev/null && owner_fix "$ALERT_STATE"
+				echo "   alert posted to Discord"
+			else
+				echo "   ! the Discord alert could not be posted; next run retries" >&2
+			fi
+		fi
+		return 1
+	fi
+	if [ -f "$ALERT_STATE" ]; then
+		since=$(cat "$ALERT_STATE" 2>/dev/null || true)
+		if [ -z "$url" ] || discord_post ":white_check_mark: Sklad on $host is healthy again ($now; problem since $since)."; then
+			rm -f "$ALERT_STATE"
+			echo "$now sklad-stack check: recovered (problem since $since)"
+		fi
+	fi
+	[ $quiet = 1 ] || note "healthy"
+}
+
+# schedule [DIR] / unschedule — nightly backup and 5-minute check in QNAP's
+# persistent crontab. Every line carries $CRON_MARK, so re-running replaces it.
+cron_edit() {
+	[ -f "$CRONTAB" ] || die "$CRONTAB not found (QNAP QTS keeps its persistent crontab there)"
+	[ -w "$CRONTAB" ] || die "cannot write $CRONTAB; run it as an administrator: sudo ./scripts/sklad-stack $cmd"
+	tmp=$(mktemp)
+	grep -vF "$CRON_MARK" "$CRONTAB" >"$tmp" || true
+	[ -z "${1:-}" ] || printf '%s\n' "$@" >>"$tmp"
+	cat "$tmp" >"$CRONTAB"
+	rm -f "$tmp"
+	crontab "$CRONTAB" || die "crontab $CRONTAB failed"
+	/etc/init.d/crond.sh restart >/dev/null 2>&1 || echo "   ! /etc/init.d/crond.sh restart failed; restart crond by hand" >&2
+}
+
+schedule() {
+	root=${1:-${SKLAD_BACKUP_DIR:-$DEFAULT_BACKUP_ROOT}}
+	on_ram_disk "$root" && die "$root is on the RAM disk (lost at reboot); use a folder under /share/CACHEDEV1_DATA/<share>/"
+	mkdir -p "$root"
+	chmod 700 "$root"
+	owner_fix "$root"
+	cron_edit \
+		"30 2 * * * $HERE/scripts/sklad-stack backup $root >>$root/backup.log 2>&1 $CRON_MARK" \
+		"*/5 * * * * $HERE/scripts/sklad-stack check --quiet >>$root/check.log 2>&1 $CRON_MARK"
+	note "scheduled in $CRONTAB:"
+	grep -F "$CRON_MARK" "$CRONTAB" | sed 's/^/   /'
+	[ -n "$(env_get SKLAD_ALERT_WEBHOOK_URL)" ] ||
+		echo "   note: SKLAD_ALERT_WEBHOOK_URL is not set in $ENVFILE, so check only writes $root/check.log"
+}
+
+# prune — free disk space after a successful deployment. Keeps the current
+# image, the one ./sklad-stack rollback would start (<folder>.previous/.env),
+# sklad:test, images used by any container, and the $KEEP_IMAGES newest others.
+prune() {
+	current=$(image_tag)
+	prev=
+	[ ! -f "$HERE.previous/.env" ] || prev=$(env_get SKLAD_IMAGE_TAG "$HERE.previous/.env")
+	# docker image ls lists the newest first.
+	tags=$(docker image ls sklad --format '{{.Tag}}' | grep -vxF '<none>' || true)
+	keep=$(printf '%s\n%s\ntest\n' "$current" "$prev"
+		printf '%s\n' "$tags" | grep -vxF -e "$current" -e test | head -n "$KEEP_IMAGES"
+		docker ps -a --format '{{.Image}}' | sed -n 's/^sklad://p')
+	note "Keeping sklad:$current (current)${prev:+, sklad:$prev (rollback)} and the $KEEP_IMAGES newest other sklad images"
+	for t in $tags; do
+		printf '%s\n' "$keep" | grep -qxF "$t" && continue
+		if docker image rm "sklad:$t" >/dev/null 2>&1; then
+			echo "   removed sklad:$t"
+		else
+			echo "   ! could not remove sklad:$t (in use?)"
+		fi
+	done
+	note "Removing dangling images and build cache older than 7 days"
+	docker image prune -f >/dev/null || echo "   ! docker image prune failed"
+	docker builder prune -f --filter until=168h >/dev/null 2>&1 || echo "   (no build cache to prune)"
+	docker image ls sklad
 }
 
 rollback() {
@@ -298,6 +475,10 @@ case "$cmd" in
 		compose down "$@"
 		;;
 	backup)      backup "$@" ;;
+	check)       check "$@" ;;
+	schedule)    schedule "$@" ;;
+	unschedule)  cron_edit; note "removed the sklad-stack lines from $CRONTAB" ;;
+	prune)       prune ;;
 	restore-db)  restore_db "$@" ;;
 	restore-ca)  restore_ca "$@" ;;
 	rollback)    rollback ;;
@@ -306,7 +487,7 @@ case "$cmd" in
 	config)      compose config "$@" ;;
 	compose)     compose "$@" ;;
 	*)
-		sed -n '4,27p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '4,37p' "$0" | sed 's/^# \{0,1\}//'
 		[ -z "$cmd" ] || exit 1
 		;;
 esac

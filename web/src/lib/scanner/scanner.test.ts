@@ -80,12 +80,15 @@ describe('canonicalAssetTag', () => {
     expect(canonicalAssetTag(' pv 049 ')).toBe('PV-049')
     expect(canonicalAssetTag('pv-001')).toBe('PV-001')
     expect(canonicalAssetTag('PV-1234')).toBe('PV-1234')
+    expect(canonicalAssetTag('PV-0049')).toBe('PV-049')
   })
 
   it('leaves other codes alone apart from normalizing', () => {
     expect(canonicalAssetTag('sn-ab-12')).toBe('SN-AB-12')
     expect(canonicalAssetTag('12345')).toBe('12345')
     expect(canonicalAssetTag('  x  ')).toBe('X')
+    expect(canonicalAssetTag('CAM1')).toBe('CAM1')
+    expect(canonicalAssetTag('abc-7')).toBe('ABC-7')
   })
 })
 

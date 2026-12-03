@@ -20,8 +20,10 @@
 #                       e.g. ":8443" when QTS owns 443
 #   SKLAD_APP_UPSTREAM  app address                 (default: app:8080)
 #   SKLAD_LOG_LEVEL     Caddy log level             (default: INFO)
-#   SKLAD_HSTS_MAX_AGE  HSTS max-age in seconds,    (default: 31536000)
-#                       0 disables the header
+#   SKLAD_HSTS_MAX_AGE  HSTS max-age in seconds,    (default: 0)
+#                       0 = browsers forget/never pin HTTPS; raise it
+#                       only once every device trusts the CA (a lost
+#                       internal CA plus a long max-age locks browsers out)
 #   SKLAD_MAX_UPLOAD    request body cap            (default: 10MB)
 #
 # Additional names or addresses: append them to the HTTPS site address line and
@@ -104,7 +106,7 @@ http://{$SKLAD_LAN_IP:127.0.0.1} {
 	# Content-Security-Policy and Permissions-Policy that the scanner and the
 	# SPA need — those stay owned by the app so there is one source of truth.
 	header {
-		Strict-Transport-Security "max-age={$SKLAD_HSTS_MAX_AGE:31536000}; includeSubDomains"
+		Strict-Transport-Security "max-age={$SKLAD_HSTS_MAX_AGE:0}; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"

@@ -22,7 +22,7 @@ export function ChangePasswordPage() {
     event.preventDefault()
     setError(null)
 
-    if (newPassword.length < 8) {
+    if (newPassword.length < 12) {
       setError(t('auth.passwordTooShort'))
       return
     }
@@ -79,7 +79,7 @@ export function ChangePasswordPage() {
                 type="password"
                 autoComplete="new-password"
                 required
-                minLength={8}
+                minLength={12}
                 value={newPassword}
                 onChange={(event) => setNewPassword(event.target.value)}
               />

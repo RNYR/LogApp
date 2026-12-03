@@ -12,7 +12,8 @@
 #   3. moves the current folder to <target>.previous (kept for rollback) and
 #      puts the bundle in its place, carrying over .env and deploy/certs/
 #   4. sets SKLAD_IMAGE_TAG=<tag> in .env, recreates the containers and waits
-#      until both report healthy
+#      until both report healthy; only then prunes old images and build cache
+#      (sklad-stack prune keeps the rollback images)
 #
 # First install (no .env in the target yet): steps 2–4 stop after copying the
 # files and print what to configure; see docs/DEPLOY-QNAP.md.
@@ -184,6 +185,10 @@ fi
 note "4/4 Starting sklad:$TAG"
 cd "$TARGET"
 if ./scripts/sklad-stack up; then
+	# Only now that the new release is healthy: drop images older than the
+	# rollback points, dangling images and old build cache.
+	./scripts/sklad-stack prune ||
+		echo "nas-deploy: pruning old images failed (harmless; retry with ./scripts/sklad-stack prune)" >&2
 	note "Deployed sklad:$TAG. Rollback if needed: cd $TARGET && ./scripts/sklad-stack rollback"
 else
 	cat >&2 <<HELP

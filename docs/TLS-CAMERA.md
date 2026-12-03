@@ -169,8 +169,10 @@ Extra checks:
 * **Android and `.local`.** Android's mDNS support is patchy — if the name does
   not resolve, use the IP address or a router DNS entry ([`DEPLOY-QNAP.md`](DEPLOY-QNAP.md) §4).
 * **HSTS.** While installing trust across a fleet, `SKLAD_HSTS_MAX_AGE=0` in
-  `.env` keeps a typo from being pinned by browsers for a year; set it back to
-  `31536000` afterwards.
+  `.env` (also the default when the key is unset) keeps a typo from being
+  pinned by browsers for a year; raise it (e.g. `31536000`) only once every
+  device trusts the CA. With the internal CA, a lost CA plus a long HSTS
+  max-age locks browsers out until the CA is restored.
 * **Torch / focus.** Phones expose torch through the scan view; autofocus hunts
   on very close labels — hold the label 10–20 cm away and slightly angled.
 

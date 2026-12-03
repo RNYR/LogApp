@@ -626,6 +626,13 @@ func (a *API) apply(ctx context.Context, q queryer, st itemState, ch itemChanges
 		}
 		target.ReturnDate = value
 	}
+	// Only checked when this change touches a date, so older rows with
+	// inverted dates can still be edited in other fields.
+	dateChange := (ch.SentDate != nil && !ch.ClearSent) || (ch.ReturnDate != nil && !ch.ClearReturn)
+	if dateChange && target.SentDate.Valid && target.ReturnDate.Valid &&
+		target.ReturnDate.String < target.SentDate.String {
+		return itemTarget{}, &validationError{details: []string{"return_date must not be before sent_date"}}
+	}
 	return target, nil
 }
 
@@ -821,6 +828,11 @@ func (a *API) handleCreateItem(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		a.writeItemError(w, r, err)
 		return
+	}
+	// A new entry that is already out (status other than Feasibility) is a
+	// rental like any other and is announced the same way.
+	if change, ok := rentalChange(itemState{}, created); ok {
+		a.announceRentals(r, []jobs.RentalChange{change})
 	}
 	writeData(w, http.StatusCreated, created)
 }

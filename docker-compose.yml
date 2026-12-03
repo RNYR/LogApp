@@ -102,7 +102,7 @@ services:
   caddy:
     # 2.5+ for the `pki` block, 2.7+ for `request_body`; pin the major and let
     # patch/minor updates flow in.
-    image: caddy:2-alpine
+    image: caddy:2.11.9-alpine
     container_name: sklad-caddy
     restart: unless-stopped
     # An init process as PID 1 reaps orphaned children. Without it, every TLS
@@ -133,7 +133,7 @@ services:
       # Caddy's log level is separate from the app's SKLAD_LOG_LEVEL (Caddy
       # expects upper case, the app lower case).
       SKLAD_LOG_LEVEL: ${SKLAD_CADDY_LOG_LEVEL:-INFO}
-      SKLAD_HSTS_MAX_AGE: ${SKLAD_HSTS_MAX_AGE:-31536000}
+      SKLAD_HSTS_MAX_AGE: ${SKLAD_HSTS_MAX_AGE:-0}
       SKLAD_MAX_UPLOAD: ${SKLAD_MAX_UPLOAD:-10MB}
 
     volumes:

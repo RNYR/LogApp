@@ -103,16 +103,17 @@ export function normalizeScanValue(raw: string): string {
 }
 
 /**
- * Canonical asset tag for a code typed by hand: `pv-5`, `PV5` and `pv 005`
- * all become `PV-005` (letters, hyphen, number padded to three digits). Codes
- * of any other shape are only normalized. Scanned labels are exact and do not
- * go through this.
+ * Canonical asset tag for a code typed by hand: `pv-5`, `PV5`, `pv 005` and
+ * `PV-0005` all become `PV-005` (number padded to three digits). Only the PV
+ * scheme is rewritten; codes of any other shape (`CAM1`, `SN-AB-12`) are only
+ * normalized. Scanned labels are exact and do not go through this.
  */
 export function canonicalAssetTag(raw: string): string {
   const code = normalizeScanValue(raw)
-  const match = /^([A-Z]+)[\s-]*(\d+)$/.exec(code)
+  const match = /^PV[\s-]*(\d+)$/.exec(code)
   if (!match) return code
-  return `${match[1]}-${match[2].padStart(3, '0')}`
+  const digits = match[1].replace(/^0+(?=\d)/, '')
+  return `PV-${digits.padStart(3, '0')}`
 }
 
 // ---------------------------------------------------------------------------

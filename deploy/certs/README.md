@@ -123,7 +123,7 @@ paths stay the same.
 | `SKLAD_HOST_ALT` | short mDNS name | `sklad` |
 | `SKLAD_LAN_IP` | NAS LAN address — **put the address in the certificate** or phones will reject it | `127.0.0.1` |
 | `SKLAD_PUBLIC_PORT` | port appended to the HTTPS redirect target, e.g. `:8443` | empty (443) |
-| `SKLAD_HSTS_MAX_AGE` | HSTS `max-age`; `0` disables the header while you are still installing trust | `31536000` |
+| `SKLAD_HSTS_MAX_AGE` | HSTS `max-age`; `0` disables the header while you are still installing trust; raise it only once every device trusts the CA | `0` |
 
 * Add more names by appending them to the site address line in the Caddyfile
   (and, to control the redirect port, to the `http://` blocks).

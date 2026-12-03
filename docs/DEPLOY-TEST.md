@@ -50,7 +50,7 @@ If there was no `.env.test` yet, the push stops after copying and tells you to:
 cd /share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad-test
 cp .env.test.example .env.test && chmod 600 .env.test
 vi .env.test       # SKLAD_TEST_LAN_IP=<nas-ip>, SKLAD_ADMIN_PASSWORD=<test password>
-export PATH=/share/CACHEDEV1_DATA/.qpkg/container-station/bin:$PATH
+export PATH=/share/CACHEDEV1_DATA/.qpkg/container-station/bin:/share/CACHEDEV1_DATA/.qpkg/container-station/usr/local/lib/docker/cli-plugins:$PATH
 ./scripts/test-stack up
 ```
 
