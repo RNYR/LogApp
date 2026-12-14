@@ -222,7 +222,7 @@ func Recoverer(log *slog.Logger) func(http.Handler) http.Handler {
 // `blob:` for camera streams and scanner workers, and `'unsafe-inline'` for
 // Tailwind/inline style attributes. Tighten this list, never widen it, without
 // recorded evidence.
-func SecurityHeaders(secure bool) func(http.Handler) http.Handler {
+func SecurityHeaders(_ bool) func(http.Handler) http.Handler {
 	policy := strings.Join([]string{
 		"default-src 'self'",
 		"base-uri 'self'",
@@ -248,9 +248,9 @@ func SecurityHeaders(secure bool) func(http.Handler) http.Handler {
 			header.Set("Cross-Origin-Opener-Policy", "same-origin")
 			// Camera access is the app's core feature; everything else is denied.
 			header.Set("Permissions-Policy", "camera=(self), microphone=(), geolocation=(), payment=()")
-			if secure {
-				header.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-			}
+			// No Strict-Transport-Security here: Caddy owns it
+			// (SKLAD_HSTS_MAX_AGE, default 0). With the private CA a one-year
+			// HSTS from the app could lock browsers out after a CA loss.
 			next.ServeHTTP(w, r)
 		})
 	}

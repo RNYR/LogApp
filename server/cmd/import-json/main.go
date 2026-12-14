@@ -415,7 +415,9 @@ func loadValueIDs(ctx context.Context, tx *sql.Tx, table string) (map[string]int
 		if err := rows.Scan(&id, &value); err != nil {
 			return nil, fmt.Errorf("scan %s: %w", table, err)
 		}
-		ids[value] = id
+		// Option values are COLLATE NOCASE in the schema, so look them up the
+		// same way: legacy "feasibility" must find the seeded "Feasibility".
+		ids[strings.ToLower(strings.TrimSpace(value))] = id
 	}
 	return ids, rows.Err()
 }
@@ -424,11 +426,26 @@ func importItems(ctx context.Context, tx *sql.Tx, items []legacyItem, typeIDs, s
 	for _, item := range items {
 		tag := strings.TrimSpace(item.ID)
 		var typeID, statusID any
-		if id, ok := typeIDs[strings.TrimSpace(item.Type)]; ok && strings.TrimSpace(item.Type) != "" {
+		if key := strings.ToLower(strings.TrimSpace(item.Type)); key != "" {
+			id, ok := typeIDs[key]
+			if !ok {
+				return fmt.Errorf("item %q: unknown type %q (not in options)", tag, item.Type)
+			}
 			typeID = id
 		}
-		if id, ok := statusIDs[strings.TrimSpace(item.Status)]; ok && strings.TrimSpace(item.Status) != "" {
+		if key := strings.ToLower(strings.TrimSpace(item.Status)); key != "" {
+			id, ok := statusIDs[key]
+			if !ok {
+				return fmt.Errorf("item %q: unknown status %q (not in options)", tag, item.Status)
+			}
 			statusID = id
+		}
+		for field, value := range map[string]string{"sent date": item.SentDate, "return date": item.ReturnDate} {
+			if v := strings.TrimSpace(value); v != "" {
+				if _, err := time.Parse("2006-01-02", v); err != nil {
+					return fmt.Errorf("item %q: %s %q is not YYYY-MM-DD", tag, field, value)
+				}
+			}
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		r, err := tx.ExecContext(ctx,
@@ -456,5 +473,5 @@ func nullIfEmpty(s string) any {
 	if strings.TrimSpace(s) == "" {
 		return nil
 	}
-	return s
+	return strings.TrimSpace(s)
 }

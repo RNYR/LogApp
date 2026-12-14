@@ -12,7 +12,7 @@ only `git`, `ssh`, `tar` and `rsync` — no Docker. Four scripts do the work:
 | `scripts/make-bundle` | Mac | writes `./sklad-release` (sources + deployment files + `RELEASE` tag) |
 | `scripts/push-to-nas` | Mac | uploads the bundle and runs `nas-deploy` on the NAS |
 | `scripts/nas-deploy` | NAS | backup → build `sklad:<tag>` → swap folders → start → wait for healthy |
-| `scripts/sklad-stack` | NAS | everyday operation: `preflight`, `up`, `ps`, `logs`, `backup`, `restore-db`, `restore-ca`, `rollback`, … |
+| `scripts/sklad-stack` | NAS | everyday operation: `preflight`, `up`, `ps`, `logs`, `tls`, `check`, `backup`, `restore-db`, `restore-ca`, `rollback`, … |
 
 Layout on the NAS:
 
@@ -21,13 +21,25 @@ Layout on the NAS:
 | `/share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad` | live release folder (`.env` lives here, mode 600) |
 | `/share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad.previous` | the release before the last deployment (for `rollback`) |
 | `/share/CACHEDEV1_DATA/Feasibility_NAS/Container/.sklad-deploy-history` | one line per deploy/rollback: tag, commit, backup folder |
-| `/share/CACHEDEV1_DATA/Feasibility_NAS/Backup/sklad/<time>/` | backups made by `sklad-stack backup` (database + CA) |
+| `/share/CACHEDEV1_DATA/Feasibility_NAS/Backup/sklad/<time>/` | backups made by `sklad-stack backup` (database + CA + `.env` + Caddyfile); the newest 30 are kept |
+| `/share/CACHEDEV1_DATA/Feasibility_NAS/Backup/sklad/pre-restore-<time>/` | the live database `restore-db` replaced; never rotated, delete by hand |
 | image `sklad:<tag>` | one image per release; the previous one stays for rollback |
 | volumes `sklad_sklad_data`, `sklad_caddy_data`, `sklad_caddy_config` | database + in-volume backups, Caddy CA. Never deleted by the scripts |
 | containers `sklad-app`, `sklad-caddy` | the running stack |
 
 Never run plain `docker compose up --build` in the live folder: it would build
 over the current image tag and lose the rollback point. Use the scripts.
+
+The two routine operator flows:
+
+- **A — upgrade the live stack, keeping the live database and CA:**
+  [§5](#5-upgrade-flow-a-new-release-live-database-and-ca-unchanged)
+  (`make-bundle` → `push-to-nas` → `sklad-stack tls`).
+- **B — wipe the test stack to an empty database, build the stock there as
+  `pekat`, then make it the live database:** [FRESH-START.md](FRESH-START.md)
+  (`push-test-to-nas` without `--keep-data` → edit `.env.test` → `test-stack
+  up` → … → `test-stack export` → `sklad-stack restore-db`). Do A first when
+  the live stack runs an image older than 2.0.12.
 
 ## 1. Prepare
 
@@ -57,7 +69,7 @@ permitted rental updates without login.
 ## 2. First install
 
 From the Mac, on a clean, committed checkout of the release (tag it first, e.g.
-`v2.0.11`; `make-bundle` refuses uncommitted changes):
+`v2.0.12`; `make-bundle` refuses uncommitted changes):
 
 ```sh
 ./scripts/make-bundle                         # writes ./sklad-release, tag from git describe
@@ -84,9 +96,13 @@ Set at least:
   seed the Admin with anything shorter or with an example value. You change it
   on first login. Changing `.env` later never resets an existing account.
 - `SKLAD_LAN_IP` — the NAS address (certificate SAN and `default_sni`).
+  **Required**: browsers send no SNI for `https://<nas-ip>`, and without it
+  compose falls back to `127.0.0.1` and that handshake fails ("tlsv1 alert
+  internal error") — VPN users, who use the IP, are locked out. `nas-deploy`
+  refuses to upgrade while it is empty.
 - `SKLAD_HOST` / `SKLAD_HOST_ALT` — the names devices will use (default
   `sklad.local` / `sklad`).
-- `SKLAD_IMAGE_TAG` — the tag the push printed (e.g. `2.0.11`).
+- `SKLAD_IMAGE_TAG` — the tag the push printed (e.g. `2.0.12`).
 - `SKLAD_HSTS_MAX_AGE=0` until every device trusts the CA (also the default
   when the key is missing).
 - Ports: `80`/`443` by default. If QTS itself owns 443, use for example
@@ -172,39 +188,76 @@ Today `equipment-log` publishes ports **80** and **8787** (`http://sklad.local`,
 address. `import-json` never updates existing rows, so the live import happens
 once, inside `go`; rehearse on the test stack (§3) beforehand.
 
-## 5. Upgrade
+## 5. Upgrade (flow A: new release, live database and CA unchanged)
 
-1. Tag the release in git and test it on the test stack
-   (`./scripts/make-test-bundle && ./scripts/push-test-to-nas … --keep-data`).
-2. From the same commit:
+The normal release path. The live database (`sklad_sklad_data`) and the Caddy
+CA (`sklad_caddy_data`) stay as they are; only the image and the release
+folder change.
+
+1. Tag the release in git, let CI go green and try it on the test stack
+   ([DEPLOY-TEST.md](DEPLOY-TEST.md): `./scripts/make-test-bundle && ./scripts/push-test-to-nas David_Zitnik@<nas-ip> --keep-data`).
+2. On the Mac, from that tag:
 
    ```sh
+   git checkout v<tag>                           # clean checkout; make-bundle refuses local changes
    ./scripts/make-bundle
    ./scripts/push-to-nas David_Zitnik@<nas-ip>
    ```
 
-`nas-deploy` then, on the NAS:
+3. On the NAS, afterwards:
 
-1. copies the live `.env` and `deploy/certs/*` into the new bundle;
-2. backs up the running database and CA to `/share/CACHEDEV1_DATA/Feasibility_NAS/Backup/sklad/<time>/` —
-   if that fails, nothing changes;
-3. builds `sklad:<tag>` while the old release keeps serving — a failed build
+   ```sh
+   cd /share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad
+   ./scripts/sklad-stack ps        # both healthy
+   ./scripts/sklad-stack tls       # HTTPS by IP and by name: all OK
+   ./scripts/sklad-stack history   # the deploy line with its backup folder
+   ```
+
+   Then open `https://<nas-ip>:8443` and `https://sklad.local:8443`, sign in as
+   `pekat` and check one item.
+
+`nas-deploy` does, on the NAS:
+
+0. **checks, before anything changes** (a failure stops with nothing changed):
+   - `.env` has a non-empty `SKLAD_LAN_IP`;
+   - `sklad-app` keeps `/data` in volume `sklad_sklad_data` (else it stops:
+     the release would start on another database);
+   - `sklad-caddy` keeps its CA in volume `sklad_caddy_data`. If not (e.g. a
+     container recreated by hand on another volume) it stops and explains: a
+     different CA volume means every device has to trust a new CA. Only when
+     that is understood, push again with `--accept-ca-change`;
+   - a `sklad-app` / `sklad-caddy` that does not belong to compose project
+     `sklad` (recreated by hand) but uses the right volume is removed just
+     before the start, so compose can recreate it;
+   - pulls the Caddy image named in `docker-compose.yml` (a pull failure stops
+     here rather than after the folder switch);
+1. backs up the running database and CA to
+   `/share/CACHEDEV1_DATA/Feasibility_NAS/Backup/sklad/<time>/`, with the
+   **installed** `.env` and Caddyfile — if that fails, nothing changes;
+2. builds `sklad:<tag>` while the old release keeps serving — a failed build
    changes nothing;
-4. moves `/share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad` to `sklad.previous`, puts the new release in
-   place, sets `SKLAD_IMAGE_TAG=<tag>` in `.env`, recreates the containers and
-   waits up to 3 minutes for both to be healthy;
-5. appends a line to `/share/CACHEDEV1_DATA/Feasibility_NAS/Container/.sklad-deploy-history`;
-6. once both containers are healthy, runs `sklad-stack prune`: removes `sklad:*`
-   images except the current one, the one `rollback` would start
-   (`sklad.previous/.env`), `sklad:test`, images used by a container and the 3
-   newest others (`SKLAD_KEEP_IMAGES`), then dangling images and build cache
-   older than 7 days. Nothing is pruned when the new release is not healthy.
+3. moves `/share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad` to
+   `sklad.previous`, puts the new release in place with the live `.env` and
+   `deploy/certs/*`, sets `SKLAD_IMAGE_TAG=<tag>` in `.env` and appends a line
+   to `/share/CACHEDEV1_DATA/Feasibility_NAS/Container/.sklad-deploy-history`;
+4. recreates the containers and waits up to 3 minutes for both to be healthy;
+   then runs `sklad-stack prune`: removes `sklad:*` images except the current
+   one, the one `rollback` would start (`sklad.previous/.env`), `sklad:test`,
+   images used by a container and the 3 newest others (`SKLAD_KEEP_IMAGES`),
+   then dangling images built from the Sklad Dockerfile (label `sklad=1`; other
+   apps' images are left alone) and build cache older than 7 days. Nothing is
+   pruned when the new release is not healthy;
+5. probes HTTPS from the NAS itself (`sklad-stack tls`: by IP without SNI, and
+   by `SKLAD_HOST` / `SKLAD_HOST_ALT`) and prints a loud warning with the
+   `docker inspect` / `docker logs` commands when one fails. It does not roll
+   back for that; see [Verifying HTTPS by IP](#verifying-https-by-ip).
 
 Downtime is the container restart (seconds). The first start of a new release
 may run database migrations; after that an older image refuses the database
 (see §6). The same tag is never built twice (`--rebuild` overrides, at the cost
 of that rollback point). `./scripts/sklad-stack images` lists what is kept;
-`./scripts/sklad-stack prune` can also be run by hand.
+`./scripts/sklad-stack prune` can also be run by hand. `push-to-nas` passes
+`--no-start`, `--rebuild` and `--accept-ca-change` on to `nas-deploy`.
 
 ## 6. Rollback
 
@@ -226,8 +279,13 @@ version"*. Then restore the backup `nas-deploy` took just before the upgrade
 ```
 
 Rentals recorded between the upgrade and the restore are lost; note them before
-restoring. `restore-db` stops the app, keeps the current files in the volume
-under `/data/pre-restore-<time>/`, writes the backup and starts the app again.
+restoring. `restore-db` checks the file first (see §8), backs up the current
+database to `Backup/sklad/pre-restore-<time>/`, stops the app, keeps the
+current files in the volume under `/data/pre-restore-<time>/`, writes the
+backup and starts the app again; if it does not come up healthy, the previous
+files are put back automatically. The check runs `sklad inspect-db` from the
+newest loaded image that has it (2.0.12+), so it also works after a rollback
+to an older image.
 
 **Manual rollback** (no `sklad.previous`, e.g. a second rollback in a row): set
 `SKLAD_IMAGE_TAG` in `.env` to a tag listed by `./scripts/sklad-stack images`
@@ -248,6 +306,53 @@ Caddy's health check requests `/api/v1/health` through its own HTTPS listener
 `curl --cacert sklad-root-ca.crt https://HOST:PORT/api/v1/health`. The CA lives
 in the `sklad_caddy_data` volume: losing it means every device has to trust a
 new CA, so it is part of every `sklad-stack backup`.
+
+### Verifying HTTPS by IP
+
+Browsers send no SNI for `https://<nas-ip>`, so Caddy answers those with
+`default_sni {$SKLAD_LAN_IP}`. If `SKLAD_LAN_IP` is empty (compose then uses
+`127.0.0.1`) or `sklad-caddy` was created without the `.env` values (e.g. by
+hand), the name works but the IP fails with `tlsv1 alert internal error` —
+which locks out VPN users. Check from the NAS:
+
+```sh
+cd /share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad
+./scripts/sklad-stack tls
+```
+
+It requests `/api/v1/health` at `https://<SKLAD_LAN_IP>:<SKLAD_HTTPS_PORT>`
+(no SNI) and at `https://sklad.local` / `https://sklad` pinned to that IP,
+using `curl`, else `openssl s_client` (handshake only), else busybox `wget`
+in the Caddy image. `nas-deploy` runs it after every upgrade and
+`sklad-stack check` every 5 minutes. By hand, from the NAS or a Mac:
+
+```sh
+curl -sk https://10.77.10.2:8443/api/v1/health                                        # by IP, no SNI
+curl -sk --resolve sklad.local:8443:10.77.10.2 https://sklad.local:8443/api/v1/health # by name
+openssl s_client -connect 10.77.10.2:8443 </dev/null 2>&1 | grep -E 'subject=|alert|Verify'
+openssl s_client -connect 10.77.10.2:8443 </dev/null 2>/dev/null | openssl x509 -noout -ext subjectAltName
+```
+
+The certificate must list `IP Address:10.77.10.2` (and `sklad.local`,
+`sklad`). If the IP fails:
+
+1. `grep '^SKLAD_LAN_IP=' .env` — set it to the NAS address if empty.
+2. What the running container really got, and which CA volume it uses:
+
+   ```sh
+   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' sklad-caddy | grep SKLAD_
+   docker inspect -f '{{range .Mounts}}{{println .Destination .Type .Name .Source}}{{end}}' sklad-caddy
+   docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' sklad-caddy
+   docker logs --tail 50 sklad-caddy
+   ```
+
+   Expect `SKLAD_LAN_IP=<nas-ip>`, `/data volume sklad_caddy_data`, project
+   `sklad`, and no certificate errors in the log.
+3. Recreate Caddy from `.env` with `./scripts/sklad-stack up` (it keeps the
+   CA). A container from another compose project has to go first:
+   `docker rm -f sklad-caddy && ./scripts/sklad-stack up` — only if `/data` is
+   `sklad_caddy_data`; otherwise devices would have to trust a new CA (see §5
+   step 0). Then `./scripts/sklad-stack tls` again.
 
 PT-E300 labels are made on the printer keyboard, not uploaded. Follow
 [LABELS.md](LABELS.md): CODE128 with the exact asset ID, scan before attaching.
@@ -276,20 +381,32 @@ cd /share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad
 sudo ./scripts/sklad-stack schedule      # sudo ./scripts/sklad-stack unschedule removes it
 ```
 
-This adds two lines tagged `# sklad-stack schedule` (re-running replaces them),
-runs `crontab /etc/config/crontab` and restarts crond:
+This adds two lines tagged `# sklad-stack schedule` (re-running replaces them;
+re-run it after upgrading from 2.0.11, whose check line lacks the backup
+folder), runs `crontab /etc/config/crontab` and restarts crond:
 
 - 02:30 daily: `sklad-stack backup` → log in `Backup/sklad/backup.log`;
-- every 5 minutes: `sklad-stack check --quiet` → `Backup/sklad/check.log`.
+- every 5 minutes: `sklad-stack check --quiet <backup folder>` →
+  `Backup/sklad/check.log`.
 
 `check` exits non-zero when `sklad-app` or `sklad-caddy` is not running or not
-healthy, or when the data disk has less than 1 GB free (`SKLAD_MIN_FREE_MB`).
-With `SKLAD_ALERT_WEBHOOK_URL=<Discord webhook>` in `.env` it posts one message
-when a problem starts and one when it is over (state in
-`Container/.sklad-alert-state`); without it, it only logs. Run
-`./scripts/sklad-stack check` by hand to see the current status. A deliberate
-`sklad-stack down` also triggers the alert. Confirm after the next reboot that
-the lines are still in `/etc/config/crontab` and that `backup.log` grows.
+healthy, when HTTPS by IP or by name fails (`sklad-stack tls`), when the data
+disk has less than 1 GB free (`SKLAD_MIN_FREE_MB`), or when the newest
+time-named backup folder is older than 36 hours
+(`SKLAD_BACKUP_MAX_AGE_HOURS`; also when there is none). With
+`SKLAD_ALERT_WEBHOOK_URL=<Discord webhook>` in `.env` it posts one message when
+a problem is seen by **two checks in a row** (so a deploy or container
+recreate does not alert) and one when it is over (state in
+`Container/.sklad-check-failing` and `Container/.sklad-alert-state`); without
+it, it only logs. Docker calls are cut off after 30 s where `timeout` exists,
+and a lock (`Container/.sklad-check.lock`, stale after 10 minutes) makes a run
+skip while another one is still busy. `check.log` and `backup.log` are
+rotated at 1 MB (one `.1` kept). `SKLAD_MIN_FREE_MB` and
+`SKLAD_BACKUP_MAX_AGE_HOURS` are read from the environment, not from `.env`.
+Run `./scripts/sklad-stack check` by hand to see the current status. A
+deliberate `sklad-stack down` lasting over 5 minutes also triggers the alert.
+Confirm after the next reboot that the lines are still in
+`/etc/config/crontab` and that `backup.log` grows.
 
 **Off the NAS.** Point a Hybrid Backup Sync 3 job (or rsync to another machine)
 at `/share/CACHEDEV1_DATA/Feasibility_NAS/Backup/sklad`, daily, after 02:30, with alerts on failure; check
@@ -306,8 +423,28 @@ On demand (before risky changes): `./scripts/sklad-stack backup`.
 ./scripts/sklad-stack restore-ca /share/CACHEDEV1_DATA/Feasibility_NAS/Backup/sklad/<time>/caddy-pki.tar.gz
 ```
 
-Both ask for confirmation, keep the replaced files and wait for health;
-`restore-db` prints where its safety backup of the replaced database went.
+Both ask for confirmation, keep the replaced files and wait for health.
+
+`restore-db` first runs `sklad inspect-db` on a private copy of the file
+(read-only, no migration; from the current image, or the newest loaded image
+that has it — 2.0.12+) and refuses when:
+
+- the file is not a readable Sklad database;
+- `SKLAD_ADMIN_USERNAME` (`pekat`) is not among its **active Admin** accounts
+  (an exact name match; `SKLAD_SKIP_ADMIN_CHECK=1` overrides when you are
+  sure);
+- its schema version is newer than the running release supports (deploy that
+  release first).
+
+The confirmation shows the item count, schema version and admins of both
+databases. It then backs up the live database (with CA, `.env`, Caddyfile) to
+`Backup/sklad/pre-restore-<time>/` — that folder is never rotated — and keeps
+the old files in the volume under `/data/pre-restore-<time>/`. If copying the
+file or the following health check fails, it puts the old files back, starts
+the app again and stops with an error: the live data is never left missing.
+After a successful restore it takes a normal backup right away.
+`SKLAD_SKIP_DB_CHECK=1` skips the inspection altogether (no image with
+`inspect-db` loaded).
 
 A lost **`.env` or Caddyfile** (e.g. a new release folder after a disk
 problem): copy them back from the newest backup before `sklad-stack up`, and
@@ -322,13 +459,15 @@ grep '^SKLAD_ADMIN_USERNAME=' .env
 Every release folder ships `deploy/Caddyfile`; the backed-up `Caddyfile` (the
 file `CADDYFILE` pointed to, see `INFO`) only matters if it was edited on the
 NAS — then copy it back over that path.
- Use a
-backup from the same or an older release than the running image (a newer schema
-is refused — run that release instead). Restored session rows come back too; for
-a security recovery, follow §9 to revoke them.
+
+Use a backup from the same or an older release than the running image (a newer
+schema is refused — run that release instead). Restored session rows come back
+too; for a security recovery, follow §9 to revoke them.
 
 **Restore drill** (before go-live, then yearly) on the test stack, so the live
-service is untouched:
+service is untouched. It **overwrites the test database**: never run it while
+you are building up the stock on the test stack ([FRESH-START.md](FRESH-START.md));
+`./scripts/test-stack export` first if the test data matters.
 
 ```sh
 cd /share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad-test
@@ -348,23 +487,38 @@ reset` returns the test stack to an empty database afterwards.
 
 A local operator command, not a public reset endpoint. It targets only
 `SKLAD_ADMIN_USERNAME` with role Admin; it will not create a missing account or
-elevate an Editor. In a Bash shell on the NAS (the password is not echoed and
-not put in arguments):
+elevate an Editor. The password goes in through stdin, never as an argument.
 
-```bash
+QNAP's SSH shell is busybox `ash` (no `read -s`, no `stty`, no `PIPESTATUS`),
+so the password is **visible while you type it**: make sure nobody watches and
+clear the screen afterwards. Run it in three steps — a pasted block that
+contains `read` swallows its next line as the password:
+
+```sh
 cd /share/CACHEDEV1_DATA/Feasibility_NAS/Container/sklad
 ./scripts/sklad-stack compose stop app
-read -r -s -p 'Temporary Admin password (12–1024 bytes): ' recovery_password
-printf '\n'
-printf '%s\n' "$recovery_password" | ./scripts/sklad-stack compose run --rm --no-deps -T app reset-admin --password-stdin
-recovery_result=${PIPESTATUS[1]}
-unset recovery_password
-if [ "$recovery_result" -eq 0 ]; then
-  ./scripts/sklad-stack up
+```
+
+Then type this line on its own, press Enter, and type the temporary password
+(12–1024 bytes) followed by Enter:
+
+```sh
+read -r recovery_password
+```
+
+Then paste:
+
+```sh
+if printf '%s\n' "$recovery_password" | ./scripts/sklad-stack compose run --rm --no-deps -T app reset-admin --password-stdin; then
+  unset recovery_password; clear; ./scripts/sklad-stack up
 else
-  echo 'Recovery failed; inspect the error before restarting.'
+  unset recovery_password; echo 'Recovery failed; inspect the error before restarting.'
 fi
 ```
+
+(The `if` tests the last command of the pipe, `reset-admin`, which works in
+any POSIX shell. Where `bash` is available, `read -r -s -p 'Password: '
+recovery_password` hides the input instead.)
 
 It requires an existing database, takes a backup first (failure aborts),
 updates and reactivates the Admin, revokes its sessions and writes an audit
@@ -393,6 +547,7 @@ never blocks a rental; failures appear in the delivery log (trigger
 ## 11. Acceptance checklist (test stack, then live)
 
 - [ ] Image built on the NAS for its architecture; both containers healthy.
+- [ ] `./scripts/sklad-stack tls` OK: HTTPS by IP (VPN users) and by name.
 - [ ] Legacy import rehearsed: counts, IDs, types/statuses; personnel added.
 - [ ] Admin bootstrap, forced password change and offline recovery (§9) tested.
 - [ ] Anonymous rental updates work; identity/options/personnel changes are rejected.

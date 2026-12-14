@@ -783,8 +783,26 @@ export function createScanner(options: ScannerOptions): Scanner {
     }
   }
 
+  // Each start() gets a number; stop() bumps it. A start that finds the
+  // number changed after one of its awaits was cancelled meanwhile (the page
+  // was left while the camera prompt was open, or Start was tapped twice) and
+  // must release whatever it acquired instead of running on unseen.
+  let generation = 0
+  let starting = false
+
   async function start(): Promise<void> {
-    if (running) return
+    if (running || starting) return
+    const myGeneration = ++generation
+    const cancelled = () => myGeneration !== generation
+    starting = true
+    try {
+      await startCamera(cancelled)
+    } finally {
+      if (!cancelled()) starting = false
+    }
+  }
+
+  async function startCamera(cancelled: () => boolean): Promise<void> {
 
     if (!isSecureContextAvailable()) {
       fail({
@@ -800,8 +818,9 @@ export function createScanner(options: ScannerOptions): Scanner {
 
     setStatus('starting')
 
+    let acquired: MediaStream
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      acquired = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: facingMode },
           // Small PT-E300 labels (6-12 mm tape) need the extra pixels.
@@ -811,11 +830,20 @@ export function createScanner(options: ScannerOptions): Scanner {
         audio: false,
       })
     } catch (cause) {
-      fail(toScannerError(cause))
+      if (!cancelled()) fail(toScannerError(cause))
       return
     }
+    if (cancelled()) {
+      for (const track of acquired.getTracks()) track.stop()
+      return
+    }
+    stream = acquired
 
     await enableContinuousFocus()
+    if (cancelled()) {
+      stopStream()
+      return
+    }
 
     video.setAttribute('playsinline', 'true')
     video.muted = true
@@ -831,7 +859,11 @@ export function createScanner(options: ScannerOptions): Scanner {
     try {
       await prepareDecoder()
     } catch (cause) {
-      fail({ code: 'unsupported', message: 'Barcode decoder failed to initialise', cause })
+      if (!cancelled()) fail({ code: 'unsupported', message: 'Barcode decoder failed to initialise', cause })
+      stopStream()
+      return
+    }
+    if (cancelled()) {
       stopStream()
       return
     }
@@ -853,6 +885,8 @@ export function createScanner(options: ScannerOptions): Scanner {
   }
 
   function stop(): void {
+    generation += 1
+    starting = false
     running = false
     if (rafId !== null) {
       window.cancelAnimationFrame(rafId)

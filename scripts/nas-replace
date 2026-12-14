@@ -5,16 +5,22 @@
 # Replaces whatever Sklad TEST stack is currently installed with the freshly
 # uploaded bundle:
 #
-#   1. removes the old test containers (sklad-test-app, sklad-test-caddy),
+#   1. unless --keep-data: saves the current test database to
+#      <share>/Backup/sklad-test/pre-wipe-<time>/sklad.db (refuses to go on
+#      when that fails, unless --force-wipe)
+#   2. removes the old test containers (sklad-test-app, sklad-test-caddy),
 #      the sklad:test image, the sklad_test network and — unless --keep-data —
 #      the sklad_test_* volumes (test database + test CA)
-#   2. replaces the target folder with the new files, keeping .env.test
-#   3. builds and starts the new test stack (unless --no-start or no .env.test)
+#   3. replaces the target folder with the new files, keeping .env.test
+#   4. with --keep-data: builds and starts the new test stack (unless
+#      --no-start). Without it (a wipe) it does NOT start: the next start seeds
+#      a new Admin from .env.test, so check SKLAD_ADMIN_USERNAME (= the live
+#      Admin, pekat) and the password first, then ./scripts/test-stack up
 #
 # Only names starting with sklad-test / sklad_test / sklad:test are touched.
 # The old equipment-log app and any live Sklad stack are never affected.
 #
-#   sh nas-replace --incoming DIR --target DIR [--keep-data] [--no-start]
+#   sh nas-replace --incoming DIR --target DIR [--keep-data] [--no-start] [--force-wipe]
 # =============================================================================
 set -eu
 
@@ -22,12 +28,14 @@ INCOMING=
 TARGET=
 KEEP_DATA=0
 START=1
+FORCE_WIPE=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--incoming) INCOMING=$2; shift 2 ;;
 		--target)   TARGET=$2; shift 2 ;;
 		--keep-data) KEEP_DATA=1; shift ;;
 		--no-start) START=0; shift ;;
+		--force-wipe) FORCE_WIPE=1; shift ;;
 		*) echo "nas-replace: unknown option $1" >&2; exit 1 ;;
 	esac
 done
@@ -79,26 +87,96 @@ on_ram_disk() {
 on_ram_disk "$TARGET" && die "refusing target '$TARGET': it is on the RAM disk and would be wiped at the next reboot; use /share/CACHEDEV1_DATA/<share>/Container/sklad-test"
 command -v docker >/dev/null 2>&1 || die "docker not found"
 
+# Next to the live backups: <share>/Container/sklad-test → <share>/Backup/sklad-test.
+SAVE_ROOT="$(dirname "$(dirname "$TARGET")")/Backup/sklad-test"
+SAVED=
+
+# save_test_db — copy the test database out of volume sklad_test_data before
+# it is deleted. A running test app takes a consistent snapshot itself; a
+# stopped one is copied file by file (consistent, since nothing writes) with
+# any image that has a shell: sklad:test, another sklad:*, caddy, alpine.
+save_test_db() {
+	on_ram_disk "$SAVE_ROOT" && { echo "   ! $SAVE_ROOT is on the RAM disk" >&2; return 1; }
+	out="$SAVE_ROOT/pre-wipe-$(date -u +%Y%m%dT%H%M%SZ)"
+	mkdir -p "$out" && chmod 700 "$SAVE_ROOT" "$out" || return 1
+	if [ "$(docker inspect -f '{{.State.Running}}' sklad-test-app 2>/dev/null || true)" = true ] &&
+		path=$(docker exec sklad-test-app /usr/local/bin/sklad backup) &&
+		docker cp "sklad-test-app:$path" "$out/sklad.db" >/dev/null; then
+		:
+	else
+		img=$( { echo sklad:test; docker image ls --format '{{.Repository}}:{{.Tag}}'; } |
+			grep -E '^(sklad|caddy|alpine|busybox):' | grep -v '<none>' |
+			while read -r i; do docker image inspect "$i" >/dev/null 2>&1 && { echo "$i"; break; }; done)
+		if [ -z "$img" ]; then
+			echo "   ! no image with a shell is loaded to read the volume with" >&2
+			rm -rf "$out"
+			return 1
+		fi
+		docker stop sklad-test-app >/dev/null 2>&1 || true
+		rc=0
+		# shellcheck disable=SC2016 # expanded inside the helper container
+		docker run --rm --network none --user 0:0 --entrypoint sh -v sklad_test_data:/data:ro "$img" -c '
+			cd /data && set -- && for f in sklad.db sklad.db-wal sklad.db-shm; do [ ! -e "$f" ] || set -- "$@" "$f"; done
+			[ $# -gt 0 ] || exit 3
+			tar -cf - "$@"' >"$out/data.tar" || rc=$?
+		if [ "$rc" = 3 ]; then
+			echo "   (the volume holds no database: nothing to save)"
+			rm -rf "$out"
+			return 0
+		elif [ "$rc" != 0 ]; then
+			rm -rf "$out"
+			return 1
+		fi
+		tar -xf "$out/data.tar" -C "$out" && rm -f "$out/data.tar" || { rm -rf "$out"; return 1; }
+	fi
+	printf 'source=sklad_test_data\nsaved_by=nas-replace (before wiping the test stack)\nsaved_at=%s\n' \
+		"$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$out/INFO"
+	chmod 600 "$out"/*
+	SAVED="$out/sklad.db"
+}
+
+if [ "$KEEP_DATA" = 0 ] && docker volume inspect sklad_test_data >/dev/null 2>&1; then
+	echo "== Saving the current test database before it is wiped"
+	if save_test_db; then
+		[ -z "$SAVED" ] || echo "   saved: $SAVED"
+	elif [ "$FORCE_WIPE" = 1 ]; then
+		echo "   ! could not save the test database; wiping anyway (--force-wipe)" >&2
+	else
+		die "could not save the test database (see above), so nothing was deleted. Push with --keep-data to keep it, or --force-wipe to delete it without a copy. (sklad-test-app may be stopped now: ./scripts/test-stack up-nobuild starts it again.)"
+	fi
+fi
+
 echo "== Removing the current test stack"
 for c in sklad-test-caddy sklad-test-app; do
 	if docker inspect "$c" >/dev/null 2>&1; then
-		docker rm -f "$c" >/dev/null && echo "   removed container $c"
+		docker rm -f "$c" >/dev/null || die "could not remove container $c"
+		echo "   removed container $c"
 	fi
 done
 if [ "$KEEP_DATA" = 0 ]; then
 	for v in sklad_test_data sklad_test_caddy_data sklad_test_caddy_config; do
 		if docker volume inspect "$v" >/dev/null 2>&1; then
-			docker volume rm "$v" >/dev/null && echo "   removed volume $v"
+			docker volume rm "$v" >/dev/null ||
+				die "could not remove volume $v (still used by a container? docker ps -a --filter volume=$v); the files in $TARGET were not replaced"
+			echo "   removed volume $v"
 		fi
 	done
 else
 	echo "   keeping test volumes (--keep-data)"
 fi
 if docker network inspect sklad_test >/dev/null 2>&1; then
-	docker network rm sklad_test >/dev/null && echo "   removed network sklad_test"
+	if docker network rm sklad_test >/dev/null; then
+		echo "   removed network sklad_test"
+	else
+		echo "   ! could not remove network sklad_test (compose reuses it)" >&2
+	fi
 fi
 if docker image inspect sklad:test >/dev/null 2>&1; then
-	docker image rm sklad:test >/dev/null && echo "   removed image sklad:test"
+	if docker image rm sklad:test >/dev/null; then
+		echo "   removed image sklad:test"
+	else
+		echo "   ! could not remove image sklad:test (the next build retags it)" >&2
+	fi
 fi
 
 echo "== Replacing files in $TARGET"
@@ -123,9 +201,26 @@ if [ ! -f .env.test ]; then
 == First install: create the config, then start
    cd $TARGET
    cp .env.test.example .env.test && chmod 600 .env.test
-   vi .env.test     # SKLAD_TEST_LAN_IP and SKLAD_ADMIN_PASSWORD
+   vi .env.test     # SKLAD_TEST_LAN_IP, SKLAD_ADMIN_USERNAME (= live Admin, pekat), SKLAD_ADMIN_PASSWORD
    ./scripts/test-stack up
 NEXT
+	exit 0
+fi
+if [ "$KEEP_DATA" = 0 ]; then
+	# env_get KEY FILE — last value of KEY, without quotes.
+	env_get() { sed -n "s/^$1=//p" "$2" 2>/dev/null | tail -n 1 | tr -d '"'"'"'\r'; }
+	mine=$(env_get SKLAD_ADMIN_USERNAME .env.test)
+	live_env="$(dirname "$TARGET")/sklad/.env"
+	live=
+	[ ! -r "$live_env" ] || live=$(env_get SKLAD_ADMIN_USERNAME "$live_env")
+	cat <<NEXT
+== The test database was wiped; not starting yet. The next start creates an
+   empty database and seeds its Admin from .env.test, so check that first:
+   cd $TARGET
+   vi .env.test     # SKLAD_ADMIN_USERNAME=${live:-pekat} (now: ${mine:-admin}), SKLAD_ADMIN_PASSWORD (12+ chars), SKLAD_TEST_LAN_IP
+   ./scripts/test-stack up
+NEXT
+	[ -z "$SAVED" ] || echo "   (the previous test database is in $SAVED)"
 	exit 0
 fi
 if [ "$START" = 0 ]; then

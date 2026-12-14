@@ -5,20 +5,32 @@
 # Installs or upgrades the LIVE Sklad stack from a freshly uploaded bundle,
 # never touching the data or CA volumes:
 #
+#   0. checks before anything changes: .env has SKLAD_LAN_IP; an existing
+#      sklad-caddy / sklad-app uses the volumes sklad_caddy_data /
+#      sklad_sklad_data (a container recreated by hand under another compose
+#      project is removed so compose can recreate it); the Caddy image in
+#      docker-compose.yml is pulled
 #   1. backs up the running database and CA to <share>/Backup/sklad/<time>/
-#      (aborts the deployment when that fails)
+#      (aborts the deployment when that fails); the .env and Caddyfile saved
+#      are the installed ones
 #   2. builds image sklad:<tag> from the bundle while the old release keeps
 #      serving (a failed build changes nothing)
 #   3. moves the current folder to <target>.previous (kept for rollback) and
 #      puts the bundle in its place, carrying over .env and deploy/certs/
 #   4. sets SKLAD_IMAGE_TAG=<tag> in .env, recreates the containers and waits
 #      until both report healthy; only then prunes old images and build cache
-#      (sklad-stack prune keeps the rollback images)
+#      (sklad-stack prune keeps the rollback images), then probes HTTPS by IP
+#      and by name from the NAS and warns loudly when that fails
 #
 # First install (no .env in the target yet): steps 2–4 stop after copying the
 # files and print what to configure; see docs/DEPLOY-QNAP.md.
 #
 #   sh nas-deploy --incoming DIR --target DIR [--tag TAG] [--rebuild] [--no-start]
+#                 [--accept-ca-change]
+#
+# --accept-ca-change: deploy even though the running sklad-caddy keeps its CA
+# somewhere else than volume sklad_caddy_data. The new container uses
+# sklad_caddy_data, so devices that trust the CA it serves now lose trust.
 # =============================================================================
 set -eu
 
@@ -27,6 +39,7 @@ TARGET=
 TAG=
 REBUILD=0
 START=1
+ACCEPT_CA_CHANGE=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--incoming) INCOMING=$2; shift 2 ;;
@@ -34,6 +47,7 @@ while [ $# -gt 0 ]; do
 		--tag)      TAG=$2; shift 2 ;;
 		--rebuild)  REBUILD=1; shift ;;
 		--no-start) START=0; shift ;;
+		--accept-ca-change) ACCEPT_CA_CHANGE=1; shift ;;
 		*) echo "nas-deploy: unknown option $1" >&2; exit 1 ;;
 	esac
 done
@@ -145,6 +159,84 @@ if docker image inspect "sklad:$TAG" >/dev/null 2>&1 && [ "$REBUILD" = 0 ]; then
 	die "image sklad:$TAG already exists; use a new tag, or --rebuild to overwrite it (loses that image as a rollback point)"
 fi
 
+# --- 0. Checks: everything below either passes or stops with nothing changed.
+note "0/4 Checking .env, the running containers and the Caddy image"
+
+# (a) Without SKLAD_LAN_IP compose falls back to 127.0.0.1: Caddy then has no
+# certificate for the NAS address and https://<nas-ip> fails the handshake.
+LAN_IP=$(sed -n 's/^SKLAD_LAN_IP=//p' "$TARGET/.env" | tail -n 1 | tr -d '"'"'"'\r ')
+[ -n "$LAN_IP" ] ||
+	die "SKLAD_LAN_IP is empty or missing in $TARGET/.env. Set it to the NAS address (e.g. SKLAD_LAN_IP=10.77.10.2) and push again; without it HTTPS by IP (VPN users) fails. Nothing was changed."
+echo "   SKLAD_LAN_IP=$LAN_IP"
+PUBLIC_PORT=$(sed -n 's/^SKLAD_HTTPS_PORT=//p' "$TARGET/.env" | tail -n 1 | tr -d '"'"'"'\r ')
+case "$PUBLIC_PORT" in ''|443) PUBLIC_PORT= ;; *) PUBLIC_PORT=":$PUBLIC_PORT" ;; esac
+
+# (b) The containers must be the ones compose manages, on the pinned volumes.
+# mount_of NAME DEST — "type name source" of the mount at DEST in container NAME.
+mount_of() {
+	docker inspect -f '{{range .Mounts}}{{if eq .Destination "'"$2"'"}}{{.Type}} {{.Name}} {{.Source}}{{end}}{{end}}' "$1" 2>/dev/null || true
+}
+# project_of NAME — the compose project label of container NAME ("" if none).
+project_of() {
+	p=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$1" 2>/dev/null || true)
+	[ "$p" != "<no value>" ] || p=
+	echo "$p"
+}
+REMOVE_FIRST=
+if docker inspect sklad-app >/dev/null 2>&1; then
+	m=$(mount_of sklad-app /data)
+	case "$m" in
+		"volume sklad_sklad_data "*) ;;
+		*) die "container sklad-app keeps /data in '${m:-nothing}', not in volume sklad_sklad_data: the new release would start on a DIFFERENT database. Find out which data is the real one (docker inspect sklad-app) before deploying. Nothing was changed." ;;
+	esac
+	p=$(project_of sklad-app)
+	if [ "$p" != sklad ]; then
+		echo "   sklad-app belongs to compose project '${p:-none}', not 'sklad' (recreated by hand?): it is removed and recreated at the start"
+		REMOVE_FIRST="$REMOVE_FIRST sklad-app"
+	fi
+fi
+if docker inspect sklad-caddy >/dev/null 2>&1; then
+	m=$(mount_of sklad-caddy /data)
+	case "$m" in
+		"volume sklad_caddy_data "*) ;;
+		*)
+			if [ "$ACCEPT_CA_CHANGE" = 1 ]; then
+				echo "   ! sklad-caddy keeps its CA in '${m:-nothing}'; continuing with volume sklad_caddy_data (--accept-ca-change)"
+			else
+				cat >&2 <<STOP
+nas-deploy: container sklad-caddy keeps its CA (/data) in '${m:-nothing}',
+not in volume sklad_caddy_data. The new release would start Caddy on
+sklad_caddy_data, i.e. with a DIFFERENT root CA: every phone and laptop that
+trusts the CA served today would get certificate errors (and lose the camera)
+until it trusts the other one.
+Look first:
+   docker inspect -f '{{range .Mounts}}{{println .Destination .Type .Name .Source}}{{end}}' sklad-caddy
+   docker volume ls | grep caddy
+If the CA devices trust is in sklad_caddy_data (or you accept that devices
+must trust a new CA), push again with --accept-ca-change. Nothing was changed.
+STOP
+				exit 1
+			fi
+			;;
+	esac
+	p=$(project_of sklad-caddy)
+	if [ "$p" != sklad ]; then
+		echo "   sklad-caddy belongs to compose project '${p:-none}', not 'sklad' (recreated by hand?): it is removed and recreated at the start"
+		REMOVE_FIRST="$REMOVE_FIRST sklad-caddy"
+	fi
+fi
+
+# (c) Pull the Caddy image now: a failed pull after the folder switch would
+# leave the stack half started.
+CADDY_IMAGE=$(sed -n 's/^[[:space:]]*image:[[:space:]]*["'"'"']\{0,1\}\(caddy:[^"'"'"'[:space:]]*\).*/\1/p' "$INCOMING/docker-compose.yml" | head -n 1)
+[ -n "$CADDY_IMAGE" ] || die "no caddy image found in $INCOMING/docker-compose.yml"
+if docker image inspect "$CADDY_IMAGE" >/dev/null 2>&1; then
+	echo "   $CADDY_IMAGE is already loaded"
+else
+	docker pull "$CADDY_IMAGE" ||
+		die "pulling $CADDY_IMAGE failed (internet access from the NAS?); nothing was changed, push again"
+fi
+
 # The bundle gets the live .env first, so its own sklad-stack can take the
 # backup even when the installed release predates that script.
 carry_over "$TARGET" "$INCOMING"
@@ -152,7 +244,9 @@ carry_over "$TARGET" "$INCOMING"
 BACKUP=none
 if [ "$(docker inspect -f '{{.State.Running}}' sklad-app 2>/dev/null || true)" = true ]; then
 	note "1/4 Backing up the running database and CA"
-	out=$("$INCOMING/scripts/sklad-stack" backup "$BACKUP_ROOT") ||
+	# The .env and Caddyfile saved with it are the installed ones, not the
+	# bundle's new files.
+	out=$(SKLAD_BACKUP_CONFIG_DIR=$TARGET "$INCOMING/scripts/sklad-stack" backup "$BACKUP_ROOT") ||
 		die "pre-deploy backup failed; nothing was changed"
 	BACKUP=$(printf '%s\n' "$out" | tail -n 1)
 	echo "   $BACKUP"
@@ -178,17 +272,38 @@ printf '%s deploy tag=%s commit=%s previous=%s backup=%s\n' \
 	"$TS" "$TAG" "${COMMIT:-none}" "$OLDTAG" "$BACKUP" >>"$HISTORY"
 
 if [ "$START" = 0 ]; then
-	note "Not starting (--no-start). Run: cd $TARGET && ./scripts/sklad-stack up"
+	[ -z "$REMOVE_FIRST" ] || note "Before starting, remove the hand-made container(s):  docker rm -f$REMOVE_FIRST"
+	note "Not starting (--no-start). Run: cd $TARGET && ./scripts/sklad-stack up && ./scripts/sklad-stack tls"
 	exit 0
 fi
 
 note "4/4 Starting sklad:$TAG"
 cd "$TARGET"
+for c in $REMOVE_FIRST; do
+	docker rm -f "$c" >/dev/null || die "could not remove container $c; remove it by hand (docker rm -f $c), then: cd $TARGET && ./scripts/sklad-stack up"
+	echo "   removed $c (not managed by compose project sklad)"
+done
 if ./scripts/sklad-stack up; then
 	# Only now that the new release is healthy: drop images older than the
-	# rollback points, dangling images and old build cache.
+	# rollback points, dangling Sklad images and old build cache.
 	./scripts/sklad-stack prune ||
 		echo "nas-deploy: pruning old images failed (harmless; retry with ./scripts/sklad-stack prune)" >&2
+	note "Checking HTTPS from the NAS (by IP without SNI, and by name)"
+	if ! ./scripts/sklad-stack tls; then
+		cat >&2 <<WARN
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+nas-deploy: WARNING: sklad:$TAG is healthy, but HTTPS from the NAS itself
+FAILED for at least one address above. Users of that address (VPN users use
+https://$LAN_IP$PUBLIC_PORT) cannot connect. Not rolled back. Look at:
+   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' sklad-caddy | grep SKLAD_
+   docker inspect -f '{{range .Mounts}}{{println .Destination .Type .Name .Source}}{{end}}' sklad-caddy
+   docker logs --tail 50 sklad-caddy
+then fix .env and run ./scripts/sklad-stack up; ./scripts/sklad-stack tls
+re-checks. See docs/DEPLOY-QNAP.md "Verifying HTTPS by IP".
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+WARN
+	fi
 	note "Deployed sklad:$TAG. Rollback if needed: cd $TARGET && ./scripts/sklad-stack rollback"
 else
 	cat >&2 <<HELP

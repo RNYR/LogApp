@@ -102,7 +102,11 @@ function readCookie(name: string): string | null {
 }
 
 function getCsrfToken(): string | null {
-  return readCookie(CSRF_COOKIE_NAME) ?? inMemoryCsrfToken
+  // The token the server handed over (login or /auth/me) wins: the cookie
+  // name is configurable (sklad_test_csrf on the test stack), and cookies are
+  // not separated by port, so another Sklad on the same host may have set a
+  // `sklad_csrf` cookie of its own.
+  return inMemoryCsrfToken ?? readCookie(CSRF_COOKIE_NAME)
 }
 
 // ---------------------------------------------------------------------------
@@ -161,6 +165,15 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     throw new ApiError(0, 'network_error', 'Network error', undefined, cause)
   }
 
+  const csrf = response.headers.get('X-CSRF-Token')
+  if (csrf) setCsrfToken(csrf)
+  if (response.headers.get('X-Sklad-Session') === 'expired') {
+    // A public request went through anonymously because the session ended:
+    // show the user as signed out instead of failing later with 403s.
+    setCsrfToken(null)
+    emitUnauthorized()
+  }
+
   if (response.status === 204) {
     return undefined as unknown as T
   }
@@ -198,7 +211,13 @@ export const api = {
       setCsrfToken(res.data.csrf_token)
       return res.data
     },
-    logout: () => request<void>('/auth/logout', { method: 'POST' }),
+    logout: async (): Promise<void> => {
+      try {
+        await request<void>('/auth/logout', { method: 'POST' })
+      } finally {
+        setCsrfToken(null)
+      }
+    },
     me: async (signal?: AbortSignal): Promise<User> => {
       const res = await request<UserResponse>('/auth/me', { signal })
       return res.data

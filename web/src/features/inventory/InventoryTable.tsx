@@ -245,6 +245,9 @@ export function InventoryTable() {
       for (const draft of drafts) {
         await api.items.create(editableToInput(draft))
         created += 1
+        // Drop each entry as soon as it exists: if a later one fails, a retry
+        // must not create the earlier ones a second time.
+        setBuffer((current) => current.filter((row) => row.draft !== draft))
       }
       return created
     },

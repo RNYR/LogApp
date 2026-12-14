@@ -3,7 +3,7 @@
 #
 #   Stage 1  node:22.23.5-alpine3.23    build the SPA  (web/dist)
 #   Stage 2  golang:1.26.9-alpine3.23   build the server statically (CGO_ENABLED=0)
-#   Stage 3  alpine:3.21.10             run it as a non-root user with a healthcheck
+#   Stage 3  alpine:3.23.8              run it as a non-root user with a healthcheck
 #
 # Base images are pinned to exact versions so a rebuild on the NAS produces the
 # same image as CI. Go stays on the version CI tests with (setup-go in
@@ -102,12 +102,19 @@ RUN go version -m /out/sklad | sed -n '1,6p'
 # -----------------------------------------------------------------------------
 # Stage 3 — runtime
 # -----------------------------------------------------------------------------
-FROM alpine:3.21.10 AS runtime
+FROM alpine:3.23.8 AS runtime
 
 LABEL org.opencontainers.image.title="Sklad" \
       org.opencontainers.image.description="Equipment inventory & lending (server + embedded SPA)" \
       org.opencontainers.image.authors="David Žitník" \
       org.opencontainers.image.licenses="MIT"
+
+# Read by the NAS scripts: `sklad=1` limits `sklad-stack prune` to dangling
+# images of this Dockerfile (the NAS runs other containers too), and
+# `sklad.inspect-db=1` says the binary has `sklad inspect-db` (restore-db runs
+# it; an older binary would start a server instead).
+LABEL sklad="1" \
+      sklad.inspect-db="1"
 
 # ca-certificates: outbound HTTPS (Discord webhooks). tzdata: human-readable
 # timestamps for the tools run inside the container; the server itself embeds

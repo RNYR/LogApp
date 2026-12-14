@@ -469,10 +469,11 @@ func TestLoginRateLimitAndRecovery(t *testing.T) {
 	if _, err := env.service.Authenticate(ctx, adminUser, adminPass, "10.9.9.9", ""); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("rate-limited address was allowed to log in: %v", err)
 	}
-	// ...and the account is limited too, not just the address: the limiter keys on
-	// both, so an attacker cannot sidestep it by rotating source addresses.
-	if _, err := env.service.Authenticate(ctx, adminUser, adminPass, "10.9.9.10", ""); !errors.Is(err, ErrRateLimited) {
-		t.Fatalf("the account itself must stay limited across addresses, got %v", err)
+	// ...but only from that address: failures from one machine must not lock
+	// the Admin out everywhere (anyone on the LAN could otherwise keep the
+	// account blocked). The Admin signs in from another address.
+	if _, err := env.service.Authenticate(ctx, adminUser, adminPass, "10.9.9.10", ""); err != nil {
+		t.Fatalf("the Admin must still sign in from another address, got %v", err)
 	}
 	// A different account from a different address is unaffected.
 	other, err := env.service.CreateUser(ctx, "editor", "Editor", "", "second-password-1", RoleEditor, admin.User)

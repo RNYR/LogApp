@@ -9,7 +9,13 @@ Background and the commands behind each step: [DEPLOY-QNAP.md](DEPLOY-QNAP.md).
 The Sklad test stack (`sklad-test`) is not touched by any step here.
 
 Placeholders: `<nas-ip>` = the NAS address, `<user>` = your NAS SSH account,
-`<tag>` = the release, e.g. `2.0.11`.
+`<tag>` = the release, e.g. `2.0.12`.
+
+> The cut-over on the Pekat NAS was done on 2026-11-02. For everything after
+> it use the two routine flows in [DEPLOY-QNAP.md](DEPLOY-QNAP.md): **A** —
+> upgrade the live stack keeping its database and CA (§5); **B** — rebuild the
+> stock on a wiped test stack and promote it with `restore-db`
+> ([FRESH-START.md](FRESH-START.md)).
 
 ## 1. Before the day
 
@@ -49,7 +55,7 @@ In `.env` set:
 |---|---|
 | `SKLAD_ADMIN_USERNAME` | `pekat` — the existing Admin. **Never leave it out or change it**: with another name (default `admin`) the server seeds a second Admin and `pekat` cannot sign in |
 | `SKLAD_ADMIN_PASSWORD` | temporary password, **12+ characters** (changed on first login) |
-| `SKLAD_LAN_IP` | `<nas-ip>` |
+| `SKLAD_LAN_IP` | `<nas-ip>` — required: HTTPS by IP (VPN users) needs it, and later upgrades refuse to run without it |
 | `SKLAD_IMAGE_TAG` | `<tag>` |
 | `SKLAD_HSTS_MAX_AGE` | `0` (already the default) |
 | `SKLAD_HTTPS_PORT` etc. | only if QTS itself uses port 443: `SKLAD_HTTP_PORT=8180`, `SKLAD_HTTPS_PORT=8443`, `SKLAD_PUBLIC_PORT=:8443` |
@@ -101,6 +107,8 @@ stopped but intact. Fix the cause and run `go` again, or go back with
 - [ ] Trust the CA on one phone ([TLS-CAMERA.md](TLS-CAMERA.md)); scan a label;
       record one rental and return it.
 - [ ] `http://<nas-ip>` redirects to HTTPS.
+- [ ] `./scripts/sklad-stack tls` reports OK for the IP and both names
+      ([DEPLOY-QNAP.md, Verifying HTTPS by IP](DEPLOY-QNAP.md#verifying-https-by-ip)).
 - [ ] Reboot the NAS once; afterwards `./scripts/sklad-stack ps` shows both
       containers healthy and the data is still there.
 
@@ -132,7 +140,7 @@ It refuses while Sklad is unhealthy or before `go` has made the archive. After
       a router DNS entry or the IP).
 - [ ] Trust the CA on the remaining devices; then raise `SKLAD_HSTS_MAX_AGE`
       to `31536000` and run `./scripts/sklad-stack up`.
-- [ ] Schedule the nightly backup and the off-NAS copy
+- [ ] Schedule the nightly backup, the 5-minute check and the off-NAS copy
       ([DEPLOY-QNAP.md §8](DEPLOY-QNAP.md#8-backups-and-restore)).
 - [ ] **Revoke the old Gmail app password** of the legacy notification account.
 - [ ] After a few weeks of normal use, delete the legacy archive in

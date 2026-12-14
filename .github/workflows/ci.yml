@@ -273,6 +273,11 @@ jobs:
         run: |
           test "$(grep -cE '^ {4}init: true$' docker-compose.test.yml)" -eq 2
 
+      # A test database promoted with restore-db must have the live Admin.
+      - name: Test stack example seeds the live Admin name
+        run: |
+          grep -qx 'SKLAD_ADMIN_USERNAME=pekat' .env.test.example
+
       # The deploy scripts run on the NAS with no other test coverage.
       - name: Lint the deploy scripts (shellcheck)
         run: >-
@@ -409,6 +414,17 @@ jobs:
           # The embedded SPA must be served too (the placeholder page only
           # appears when the frontend build produced no dist/index.html).
           docker exec sklad-ci wget -qO- http://127.0.0.1:8080/ | grep -qi '<!doctype html'
+
+          # Labels the NAS scripts rely on: sklad-stack prune filters on
+          # sklad=1, restore-db only runs inspect-db where it is declared.
+          test "$(docker image inspect -f '{{index .Config.Labels "sklad"}}' sklad:ci)" = 1
+          test "$(docker image inspect -f '{{index .Config.Labels "sklad.inspect-db"}}' sklad:ci)" = 1
+          # restore-db's check, on a consistent snapshot of the seeded database.
+          snap=$(docker exec sklad-ci /usr/local/bin/sklad backup)
+          docker exec sklad-ci /usr/local/bin/sklad inspect-db "$snap" | tee /tmp/inspect.txt
+          grep -qx 'admins=admin' /tmp/inspect.txt
+          grep -qE '^schema_version=[0-9]+$' /tmp/inspect.txt
+          grep -qE '^items=[0-9]+$' /tmp/inspect.txt
           docker rm -f sklad-ci
 
       - name: Build linux/amd64 and linux/arm64 (multi-arch proof)

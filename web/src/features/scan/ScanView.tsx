@@ -46,13 +46,16 @@ export function ScanView() {
         feedback: true,
       })
     }
-    await scannerRef.current.start()
-    setTorchSupported(scannerRef.current.torchSupported)
-    const range = scannerRef.current.zoomRange
+    const scanner = scannerRef.current
+    await scanner.start()
+    // The page may have been left while the camera was starting.
+    if (scannerRef.current !== scanner || scanner.status !== 'scanning') return
+    setTorchSupported(scanner.torchSupported)
+    const range = scanner.zoomRange
     setZoomRange(range)
     // Start at 2x where the camera allows it: the label fills more of the
     // frame while the phone stays far enough away to focus.
-    if (range && range.max >= 2 && (await scannerRef.current.setZoom(2))) setZoomLevel(2)
+    if (range && range.max >= 2 && (await scanner.setZoom(2))) setZoomLevel(2)
     else setZoomLevel(range?.min ?? 1)
   }
 

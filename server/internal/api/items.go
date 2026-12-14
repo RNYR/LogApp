@@ -33,8 +33,10 @@ const (
 	maxSNLen        = 255
 	maxNoteLen      = 4000
 	maxResolveCodes = 500
-	defaultPerPage  = 20
-	maxPerPage      = 1000
+	// maxResolveCodeLen bounds one scanned or typed code.
+	maxResolveCodeLen = 128
+	defaultPerPage    = 20
+	maxPerPage        = 1000
 	// maxPage bounds deep pagination: the offset is derived from it, so a hostile
 	// page number can neither overflow nor become a negative SQL OFFSET.
 	maxPage = 1_000_000
@@ -578,6 +580,17 @@ func (a *API) apply(ctx context.Context, q queryer, st itemState, ch itemChanges
 		ReturnDate:  st.ReturnDate,
 		Note:        st.Note,
 	}
+	// A return to Feasibility keeps the previous rental's details for the
+	// record. Leaving Feasibility starts a NEW rental: it must not silently
+	// inherit the old renter, dates and note (an old return date would make it
+	// overdue at once). Fields this change sets are applied below as usual.
+	if st.Status != nil && strings.EqualFold(*st.Status, "Feasibility") &&
+		ch.Status != nil && !strings.EqualFold(strings.TrimSpace(*ch.Status), "Feasibility") {
+		target.PersonnelID = sql.NullInt64{}
+		target.SentDate = sql.NullString{}
+		target.ReturnDate = sql.NullString{}
+		target.Note = ""
+	}
 
 	if ch.PersonnelID != nil {
 		target.PersonnelID = sql.NullInt64{Int64: *ch.PersonnelID, Valid: *ch.PersonnelID > 0}
@@ -989,6 +1002,15 @@ func (a *API) handleResolveItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	for _, code := range body.Codes {
+		// Real labels are short; the cap keeps the public scan log from being
+		// filled with megabytes of junk.
+		if len(code) > maxResolveCodeLen {
+			Error(w, r, http.StatusBadRequest, CodeValidationFailed,
+				fmt.Sprintf("codes must not exceed %d characters", maxResolveCodeLen))
+			return
+		}
+	}
 	codes := normalizeCodes(body.Codes)
 	locale := requestLocale(r)
 

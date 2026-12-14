@@ -18,6 +18,12 @@ type latestBackup interface {
 	LatestBackupAt() time.Time
 }
 
+// logPruner is optionally implemented by the store: old scan events and
+// delivery records are deleted before each backup.
+type logPruner interface {
+	PruneLogs(context.Context) (int64, error)
+}
+
 // StartBackups makes a consistent SQLite backup at startup (unless a recent one
 // exists) and after each interval. Failed attempts retry after one minute.
 // Cancellation interrupts an active backup.
@@ -41,6 +47,13 @@ func runBackups(ctx context.Context, st BackupStore, log *slog.Logger, interval,
 	}
 	for ctx.Err() == nil {
 		attempt, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		if p, ok := st.(logPruner); ok {
+			if n, err := p.PruneLogs(attempt); err != nil {
+				log.Warn("pruning old log rows failed", "error", err)
+			} else if n > 0 {
+				log.Info("pruned old log rows", "rows", n)
+			}
+		}
 		path, err := st.BackupDB(attempt)
 		cancel()
 		if ctx.Err() != nil {

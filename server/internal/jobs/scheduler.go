@@ -257,9 +257,11 @@ const dailyRetryDelay = 15 * time.Minute
 // runDaily performs the scheduled check, logging its outcome.
 func (s *Scheduler) runDaily(ctx context.Context) {
 	result, err := s.Run(ctx, notify.KindOverdueDaily)
-	if err != nil && ctx.Err() == nil {
-		// Let tickDue pick today's run up again; per-day dedupe keeps items
-		// that were already reported from being sent twice.
+	// Retry later today only when nothing reached Discord and the failure is
+	// transient. A partly delivered report is not resent (its first messages
+	// would be posted again every retry), and a permanent error such as a
+	// deleted webhook would only fail again until midnight.
+	if err != nil && ctx.Err() == nil && result.Messages == 0 && !notify.IsPermanent(err) {
 		s.lastRunEnabled = false
 		s.retryAt = s.now().Add(dailyRetryDelay)
 	}

@@ -52,6 +52,9 @@ func main() {
 // run wires the configuration, the logger, the embedded assets and the HTTP
 // server, then blocks until the process is asked to stop.
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "inspect-db" {
+		return inspectDB(os.Args[2:], os.Stdout)
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "backup" || os.Args[1] == "reset-admin") {
 		return maintenance(os.Args[1], os.Args[2:])
 	}

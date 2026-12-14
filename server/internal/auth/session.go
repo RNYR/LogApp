@@ -244,11 +244,22 @@ func (s *Service) OptionalAuth(next http.Handler) http.Handler {
 			}
 			if sess != nil && s.isWorkspaceAccount(user) && !user.MustChangePassword {
 				r = r.WithContext(WithUser(WithSession(r.Context(), sess), user))
+			} else if sess == nil {
+				// The cookie names a session that expired or was revoked. The
+				// request still runs anonymously (public reads and rental
+				// saves), but the SPA must learn that the Admin is signed out
+				// instead of failing later with confusing 403s.
+				http.SetCookie(w, s.clearSessionCookie())
+				w.Header().Set(SessionStateHeader, "expired")
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
+
+// SessionStateHeader is set to "expired" on a public response when the
+// request carried a session cookie that is no longer valid.
+const SessionStateHeader = "X-Sklad-Session"
 
 // RequireAuth resolves the session cookie and places the session and user in
 // the request context. It rejects anonymous, expired or inactive sessions and

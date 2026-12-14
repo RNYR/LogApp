@@ -16,6 +16,9 @@ import (
 const (
 	publicWriteLimit  = 120
 	publicWriteWindow = 10 * time.Minute
+	// Scan lookups are logged, so anonymous ones get a budget too; scanning
+	// a whole shelf one label at a time stays far below it.
+	publicScanLimit = 1200
 )
 
 // writeLimiter is a fixed-window counter per client address.
@@ -62,12 +65,21 @@ func (l *writeLimiter) allow(key string, now time.Time) (bool, time.Duration) {
 
 // publicWriteLimit applies the anonymous write budget.
 func (a *API) publicWriteLimit(next http.Handler) http.Handler {
+	return a.limitAnonymous(func() *writeLimiter { return a.writeLimiter }, next)
+}
+
+// publicScanLimit applies the anonymous scan-lookup budget.
+func (a *API) publicScanLimit(next http.Handler) http.Handler {
+	return a.limitAnonymous(func() *writeLimiter { return a.scanLimiter }, next)
+}
+
+func (a *API) limitAnonymous(limiter func() *writeLimiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if auth.UserFrom(r.Context()) == nil && a.writeLimiter != nil {
-			ok, retry := a.writeLimiter.allow(ClientIP(r, a.cfg.TrustProxy), a.now())
+		if l := limiter(); auth.UserFrom(r.Context()) == nil && l != nil {
+			ok, retry := l.allow(ClientIP(r, a.cfg.TrustProxy), a.now())
 			if !ok {
 				w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds())+1))
-				Error(w, r, http.StatusTooManyRequests, CodeRateLimited, "too many saves; try again later")
+				Error(w, r, http.StatusTooManyRequests, CodeRateLimited, "too many requests; try again later")
 				return
 			}
 		}

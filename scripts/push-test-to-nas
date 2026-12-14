@@ -5,13 +5,18 @@
 #   ./scripts/push-test-to-nas David_Zitnik@10.77.10.2
 #   ./scripts/push-test-to-nas David_Zitnik@10.77.10.2 --keep-data
 #   ./scripts/push-test-to-nas David_Zitnik@10.77.10.2 --no-start
+#   ./scripts/push-test-to-nas David_Zitnik@10.77.10.2 --force-wipe
 #   ./scripts/push-test-to-nas David_Zitnik@10.77.10.2 --target /share/CACHEDEV1_DATA/<share>/Container/sklad-test
 #
 # 1. uploads ./sklad-test to a staging folder next to the target
-# 2. on the NAS (scripts/nas-replace): removes the currently running test
-#    stack — containers, sklad:test image, network and, unless --keep-data, the
-#    test database/CA volumes — replaces the target folder (your .env.test is
-#    kept) and builds + starts the new version.
+# 2. on the NAS (scripts/nas-replace): unless --keep-data, saves the current
+#    test database to <share>/Backup/sklad-test/pre-wipe-<time>/ (stops if it
+#    cannot, unless --force-wipe); removes the currently running test stack —
+#    containers, sklad:test image, network and, unless --keep-data, the test
+#    database/CA volumes — and replaces the target folder (your .env.test is
+#    kept). With --keep-data it then builds + starts the new version; after a
+#    wipe it does NOT start, so you can check .env.test (SKLAD_ADMIN_USERNAME
+#    = the live Admin, pekat) before the new Admin is seeded.
 #
 # The old equipment-log app and any live stack are never touched. One SSH
 # connection is reused, so you enter the password once. Needs ssh + tar only.
@@ -27,15 +32,15 @@ REPLACE_ARGS=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--target) TARGET=$2; shift 2 ;;
-		--keep-data|--no-start) REPLACE_ARGS+=("$1"); shift ;;
-		-h|--help) sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		--keep-data|--no-start|--force-wipe) REPLACE_ARGS+=("$1"); shift ;;
+		-h|--help) sed -n '3,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		-*) echo "unknown option $1" >&2; exit 1 ;;
 		*) HOST=$1; shift ;;
 	esac
 done
 
 SRC=sklad-test
-[ -n "$HOST" ] || { echo "usage: $0 <user@nas-ip> [--keep-data] [--no-start] [--target DIR]" >&2; exit 1; }
+[ -n "$HOST" ] || { echo "usage: $0 <user@nas-ip> [--keep-data] [--no-start] [--force-wipe] [--target DIR]" >&2; exit 1; }
 [ -f "$SRC/docker-compose.test.yml" ] || { echo "$SRC/ not found: run ./scripts/make-test-bundle first" >&2; exit 1; }
 while [ "$TARGET" != / ] && [ "${TARGET%/}" != "$TARGET" ]; do TARGET=${TARGET%/}; done
 # nas-replace deletes the target folder: accept only an absolute path to a TEST

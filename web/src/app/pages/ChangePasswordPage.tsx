@@ -37,7 +37,8 @@ export function ChangePasswordPage() {
       await refresh()
       navigate('/', { replace: true })
     } catch (cause) {
-      if (cause instanceof ApiError && cause.isValidation) setError(t('errors.validation'))
+      if (cause instanceof ApiError && cause.code === 'current_password_incorrect') setError(t('auth.currentPasswordIncorrect'))
+      else if (cause instanceof ApiError && cause.isValidation) setError(t('errors.validation'))
       else if (cause instanceof ApiError && cause.isUnauthorized) setError(t('auth.invalidCredentials'))
       else setError(t('errors.server'))
     } finally {

@@ -72,6 +72,8 @@ const (
 	CodeInternal               = "internal_error"
 	CodePasswordChangeRequired = "password_change_required"
 	CodeCSRFFailed             = "csrf_failed"
+	// CodeCurrentPasswordWrong lets the SPA say exactly what was wrong.
+	CodeCurrentPasswordWrong = "current_password_incorrect"
 )
 
 // Sentinel errors returned by Service methods; handlers map them onto HTTP
@@ -251,7 +253,7 @@ func newLoginLimiter() *loginLimiter {
 }
 
 // allow records an attempt and reports whether it is permitted. Keys should be
-// "ip:<addr>" and "user:<lowercased username>".
+// "ip:<addr>" and "user:<lowercased username>@<addr>".
 func (l *loginLimiter) allow(key string, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -480,7 +482,11 @@ func (s *Service) isWorkspaceAccount(u *User) bool {
 // and records the login. It returns one of ErrInvalidCredentials,
 // ErrInactiveAccount or ErrRateLimited on failure.
 func (s *Service) Authenticate(ctx context.Context, username, password, ip, userAgent string) (*LoginResult, error) {
-	userKey := strings.ToLower(strings.TrimSpace(username))
+	// The per-account counter is kept per client address: counted globally,
+	// anyone could keep the Admin locked out with ten wrong passwords every
+	// window. Passwords are 12+ characters and Argon2id-hashed, so per-address
+	// limits are enough against guessing.
+	userKey := strings.ToLower(strings.TrimSpace(username)) + "@" + ip
 	now := s.now()
 	if !s.limiter.allow("ip:"+ip, now) || !s.limiter.allow("user:"+userKey, now) {
 		return nil, ErrRateLimited
@@ -849,6 +855,12 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 		s.http.WriteError(w, r, http.StatusUnauthorized, CodeUnauthorized, "authentication required")
 		return
 	}
+	// The SPA cannot always read the CSRF cookie (its name is configurable,
+	// e.g. sklad_test_csrf on the test stack), so after a page reload it takes
+	// the token from here.
+	if sess := SessionFrom(r.Context()); sess != nil {
+		w.Header().Set("X-CSRF-Token", sess.CSRF)
+	}
 	s.http.WriteJSON(w, http.StatusOK, map[string]any{"data": u})
 }
 
@@ -869,7 +881,7 @@ func (s *Service) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.ChangePassword(r.Context(), u.ID, sessionTokenFrom(r, s.sess), req.CurrentPassword, req.NewPassword); err != nil {
 		if errors.Is(err, ErrPasswordMismatch) {
-			s.http.WriteError(w, r, http.StatusBadRequest, CodeValidationFailed, "current password is incorrect")
+			s.http.WriteError(w, r, http.StatusBadRequest, CodeCurrentPasswordWrong, "current password is incorrect")
 			return
 		}
 		if errors.Is(err, ErrNotFound) {

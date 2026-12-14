@@ -79,6 +79,8 @@ type API struct {
 	rentals   RentalAnnouncer
 	// writeLimiter caps anonymous rental saves per client (see ratelimit.go).
 	writeLimiter *writeLimiter
+	// scanLimiter caps anonymous scan lookups (each one is logged).
+	scanLimiter *writeLimiter
 }
 
 // New builds an API instance. Config is required; a nil logger is replaced by a
@@ -122,6 +124,7 @@ func New(opts Options) *API {
 		scheduler:    opts.Scheduler,
 		rentals:      opts.Rentals,
 		writeLimiter: newWriteLimiter(publicWriteLimit, publicWriteWindow),
+		scanLimiter:  newWriteLimiter(publicScanLimit, publicWriteWindow),
 	}
 	return a
 }
@@ -198,7 +201,7 @@ func (a *API) mountPublicDomainRoutes(r chi.Router) {
 		}
 		read.Get("/items", a.handleListItems)
 		read.Get("/items/{itemId}", a.handleGetItem)
-		read.Post("/items/resolve", a.handleResolveItems)
+		read.With(a.publicScanLimit).Post("/items/resolve", a.handleResolveItems)
 		read.Get("/personnel", a.handleListPersonnel)
 		read.With(a.publicWriteLimit, a.rentalWriteGuard).Patch("/items/{itemId}", a.handlePatchItem)
 		read.With(a.publicWriteLimit, a.rentalWriteGuard).Post("/items/bulk", a.handleBulkUpdate)

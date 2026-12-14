@@ -364,6 +364,37 @@ func removeStalePending(dir string, now time.Time) {
 	}
 }
 
+// Retention of the append-only log tables. The audit log is kept: it is the
+// history of who changed what and grows only with real edits. Scan events
+// (written by public lookups) and notification deliveries are operational
+// records nobody needs after these periods.
+const (
+	scanEventRetention = 180 * 24 * time.Hour
+	deliveryRetention  = 365 * 24 * time.Hour
+)
+
+// PruneLogs deletes scan events and notification deliveries older than their
+// retention period and reports how many rows went.
+func (s *Store) PruneLogs(ctx context.Context) (int64, error) {
+	now := s.now().UTC()
+	var total int64
+	for _, q := range []struct {
+		query string
+		age   time.Duration
+	}{
+		{"DELETE FROM scan_events WHERE created_at < ?", scanEventRetention},
+		{"DELETE FROM notification_deliveries WHERE created_at < ?", deliveryRetention},
+	} {
+		res, err := s.db.ExecContext(ctx, q.query, now.Add(-q.age).Format(time.RFC3339))
+		if err != nil {
+			return total, fmt.Errorf("store: prune logs: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total, nil
+}
+
 // LatestBackupAt returns the modification time of the newest completed
 // database backup, or the zero time when there is none.
 func (s *Store) LatestBackupAt() time.Time {
@@ -438,6 +469,16 @@ func (s *Store) Snapshot(ctx context.Context) (string, error) {
 
 	pruneFiles(dir, "snapshot_*.json", DefaultSnapshotRetention)
 	return dst, nil
+}
+
+// SupportedSchemaVersion returns the number of migrations this binary ships,
+// i.e. the schema version a database has after Open.
+func SupportedSchemaVersion() (int, error) {
+	files, err := fs.Glob(migrationsFS, "migrations/*.sql")
+	if err != nil {
+		return 0, err
+	}
+	return len(files), nil
 }
 
 // schemaVersion returns the number of migrations applied.

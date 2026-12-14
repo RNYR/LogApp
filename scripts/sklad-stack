@@ -17,18 +17,27 @@
 #   ./scripts/sklad-stack backup [DIR]    database + CA + .env + Caddyfile copy
 #                                         into DIR/<time>/ (default
 #                                         <share>/Backup/sklad)
-#   ./scripts/sklad-stack check [--quiet] containers healthy + free disk; posts a
-#                                         Discord alert (SKLAD_ALERT_WEBHOOK_URL)
-#                                         once per outage and once on recovery
+#   ./scripts/sklad-stack check [--quiet] [DIR]
+#                                         containers healthy, HTTPS by IP and
+#                                         name, free disk, newest backup in DIR
+#                                         < 36 h; posts a Discord alert
+#                                         (SKLAD_ALERT_WEBHOOK_URL) after two
+#                                         failing checks in a row, once per
+#                                         outage, and once on recovery
+#   ./scripts/sklad-stack tls             HTTPS by IP (no SNI) and by name,
+#                                         probed from the NAS itself
 #   ./scripts/sklad-stack schedule [DIR]  (as admin) nightly backup at 02:30 and a
 #                                         check every 5 min in /etc/config/crontab
 #   ./scripts/sklad-stack unschedule      remove those crontab lines again
 #   ./scripts/sklad-stack prune           remove old sklad:* images (keeps the
 #                                         current, the rollback one and the
 #                                         SKLAD_KEEP_IMAGES=3 newest others),
-#                                         dangling images and old build cache
+#                                         dangling Sklad images and old build cache
 #   ./scripts/sklad-stack restore-db FILE replace the database with a backup or
-#                                         a test-stack export (backs up first)
+#                                         a test-stack export: checks the admin
+#                                         account and schema version, backs up
+#                                         first, puts the old database back if
+#                                         the new one does not come up healthy
 #   ./scripts/sklad-stack restore-ca FILE replace the Caddy CA with a backup
 #   ./scripts/sklad-stack rollback        go back to the previous release
 #   ./scripts/sklad-stack history         deployments made by nas-deploy
@@ -56,6 +65,11 @@ BACKUP_KEEP=${SKLAD_BACKUP_KEEP:-30}
 # check: remembers an ongoing outage next to the deploy history, so it survives
 # deployments (the release folder itself is replaced each time).
 ALERT_STATE="$(dirname "$HERE")/.sklad-alert-state"
+# First failing check (an alert needs two in a row) and the lock that keeps
+# cron runs from piling up when docker hangs.
+CHECK_FAILING="$(dirname "$HERE")/.sklad-check-failing"
+CHECK_LOCK="$(dirname "$HERE")/.sklad-check.lock"
+BACKUP_MAX_AGE_H=${SKLAD_BACKUP_MAX_AGE_HOURS:-36}
 MIN_FREE_MB=${SKLAD_MIN_FREE_MB:-1024}
 KEEP_IMAGES=${SKLAD_KEEP_IMAGES:-3}
 # QNAP's persistent crontab (/etc/crontab itself is rebuilt at boot).
@@ -104,6 +118,20 @@ fi
 env_get() {
 	sed -n "s/^$1=//p" "${2:-$ENVFILE}" 2>/dev/null | tail -n 1 | tr -d '"'"'"'\r'
 }
+
+# kv TEXT KEY — value of a KEY=value line in TEXT (inspect-db output).
+kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | tail -n 1; }
+
+# with_timeout SECS CMD... — run CMD, killed after SECS where a timeout tool
+# exists (busybox before 1.30 spells it `timeout -t SECS`). CMD must be a
+# program, not a shell function.
+if timeout 5 true >/dev/null 2>&1; then
+	with_timeout() { _secs=$1; shift; timeout "$_secs" "$@"; }
+elif timeout -t 5 true >/dev/null 2>&1; then
+	with_timeout() { _secs=$1; shift; timeout -t "$_secs" "$@"; }
+else
+	with_timeout() { shift; "$@"; }
+fi
 
 confirm() {
 	printf 'Type "%s" to continue: ' "$1"
@@ -201,12 +229,26 @@ preflight() {
 	[ $ok = 1 ] && note "preflight OK" || die "preflight found problems (see above)"
 }
 
+# rotate_log FILE — keep a cron log under 1 MB: copy it to FILE.1 and empty
+# it in place (the cron line keeps appending to the same file).
+rotate_log() {
+	[ -f "$1" ] || return 0
+	[ "$(wc -c <"$1" 2>/dev/null || echo 0)" -gt 1048576 ] || return 0
+	cp "$1" "$1.1" 2>/dev/null && : >"$1" || true
+}
+
+# backup [DIR [NAME]] — NAME (default: the UTC time) is the folder inside DIR.
+# Only time-named folders are rotated, so e.g. pre-restore-<time> is kept.
+# SKLAD_BACKUP_CONFIG_DIR (set by nas-deploy) names the folder whose .env and
+# Caddyfile are copied, when that is not this one.
 backup() {
 	root=${1:-${SKLAD_BACKUP_DIR:-$DEFAULT_BACKUP_ROOT}}
 	on_ram_disk "$root" && die "$root is on the RAM disk (lost at reboot); use a folder under /share/CACHEDEV1_DATA/<share>/"
 	running "$APP" || die "$APP is not running; start it first (the backup is taken by the server binary)"
+	rotate_log "$root/backup.log"
 	ts=$(date -u +%Y%m%dT%H%M%SZ)
-	out="$root/$ts"
+	out="$root/${2:-$ts}"
+	[ ! -e "$out" ] || die "$out already exists"
 	mkdir -p "$out"
 	chmod 700 "$root" "$out"
 	path=$(docker exec "$APP" /usr/local/bin/sklad backup) || die "database backup failed"
@@ -218,19 +260,24 @@ backup() {
 	fi
 	# The configuration too: a lost .env (admin name, ports, image tag) has to be
 	# rebuilt by hand otherwise. It holds the seed password: mode 600.
-	if [ -f "$ENVFILE" ]; then
-		cp "$ENVFILE" "$out/.env" && chmod 600 "$out/.env"
+	cfgdir=${SKLAD_BACKUP_CONFIG_DIR:-$HERE}
+	if [ -f "$cfgdir/$ENVFILE" ]; then
+		cp "$cfgdir/$ENVFILE" "$out/.env" && chmod 600 "$out/.env"
 	else
-		echo "   ! $ENVFILE not found: not backed up"
+		echo "   ! $cfgdir/$ENVFILE not found: not backed up"
 	fi
-	caddyfile=$(env_get CADDYFILE)
+	caddyfile=$(env_get CADDYFILE "$cfgdir/$ENVFILE")
 	caddyfile=${caddyfile:-./deploy/Caddyfile}
-	if [ -f "$caddyfile" ]; then
-		cp "$caddyfile" "$out/Caddyfile"
+	case "$caddyfile" in
+		/*) cfile=$caddyfile ;;
+		*) cfile="$cfgdir/${caddyfile#./}" ;;
+	esac
+	if [ -f "$cfile" ]; then
+		cp "$cfile" "$out/Caddyfile"
 	else
-		echo "   ! $caddyfile (CADDYFILE) not found: not backed up"
+		echo "   ! $cfile (CADDYFILE) not found: not backed up"
 	fi
-	printf 'image=sklad:%s\nsource=%s\ncaddyfile=%s\n' "$(image_tag)" "$path" "$caddyfile" >"$out/INFO"
+	printf 'image=sklad:%s\nsource=%s\ncaddyfile=%s\nconfig_from=%s\n' "$(image_tag)" "$path" "$caddyfile" "$cfgdir" >"$out/INFO"
 	chmod 600 "$out"/*
 	owner_fix "$out"
 	echo "$out"
@@ -239,48 +286,179 @@ backup() {
 		while read -r old; do rm -rf "$old" || echo "   ! could not remove old backup $old" >&2; done
 }
 
+# inspector_image — a loaded sklad image whose binary has `inspect-db` (label
+# sklad.inspect-db, 2.0.12 and later): the current release if it has it, else
+# the newest other one. An older binary would start a server instead.
+inspector_image() {
+	tags=$(docker image ls sklad --format '{{.Tag}}' 2>/dev/null | grep -vxF '<none>' || true)
+	for t in "$(image_tag)" $tags; do
+		if [ "$(docker image inspect -f '{{index .Config.Labels "sklad.inspect-db"}}' "sklad:$t" 2>/dev/null || true)" = 1 ]; then
+			echo "sklad:$t"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# inspect_file FILE IMAGE — `sklad inspect-db` on a private copy of FILE (it
+# never touches FILE itself), run as the calling user so a mode-600 copy is
+# readable. Prints the key=value lines.
+inspect_file() {
+	_tmp=$(mktemp -d "$HERE/.inspect-db.XXXXXX") || return 1
+	chmod 700 "$_tmp"
+	_rc=1
+	if cp "$1" "$_tmp/sklad.db" && chmod 600 "$_tmp/sklad.db"; then
+		if with_timeout 120 docker run --rm --network none --user "$(id -u):$(id -g)" \
+			--entrypoint /usr/local/bin/sklad -v "$_tmp:/in" "$2" inspect-db /in/sklad.db; then
+			_rc=0
+		fi
+	fi
+	rm -rf "$_tmp"
+	return $_rc
+}
+
+# inspect_live IMAGE — `sklad inspect-db` on the live database in the volume.
+inspect_live() {
+	if running "$APP" && [ "$1" = "sklad:$(image_tag)" ]; then
+		with_timeout 120 docker exec "$APP" /usr/local/bin/sklad inspect-db /data/sklad.db
+	else
+		with_timeout 120 docker run --rm --network none --entrypoint /usr/local/bin/sklad \
+			-v "$DATA_VOLUME:/data" "$1" inspect-db /data/sklad.db
+	fi
+}
+
+# put_back TS TAG — undo a restore whose copy or start failed: drop the new
+# files, move the ones kept in /data/pre-restore-TS back and start the app.
+put_back() {
+	echo "sklad-stack: putting the previous database back" >&2
+	compose stop app >/dev/null 2>&1 || true
+	if ! docker run --rm --network none --entrypoint sh -v "$DATA_VOLUME:/data" "sklad:$2" -c "
+		set -e
+		keep=/data/pre-restore-$1
+		rm -f /data/sklad.db.restoring
+		# Only once the old database itself was moved away is whatever sklad.db*
+		# sits in /data now the new copy (or files the new start created).
+		if [ -e \"\$keep/sklad.db\" ]; then
+			rm -f /data/sklad.db /data/sklad.db-wal /data/sklad.db-shm
+		fi
+		for f in sklad.db-wal sklad.db-shm sklad.db; do
+			[ ! -e \"\$keep/\$f\" ] || mv \"\$keep/\$f\" /data/
+		done
+		rmdir \"\$keep\" 2>/dev/null || true
+	"; then
+		echo "sklad-stack: PUTTING THE OLD DATABASE BACK FAILED. Its files are in /data/pre-restore-$1 inside volume $DATA_VOLUME; the safety backup is $safety" >&2
+		return 1
+	fi
+	compose start app && wait_healthy
+}
+
 restore_db() {
 	src=${1:-}
 	[ -n "$src" ] && [ -f "$src" ] || die "usage: restore-db <backup>/sklad.db"
 	tag=$(image_tag)
 	docker image inspect "sklad:$tag" >/dev/null 2>&1 || die "image sklad:$tag not found"
+	root=${SKLAD_BACKUP_DIR:-$DEFAULT_BACKUP_ROOT}
+	on_ram_disk "$root" && die "$root is on the RAM disk (lost at reboot); set SKLAD_BACKUP_DIR to a folder under /share/CACHEDEV1_DATA/<share>/"
 	# Only SKLAD_ADMIN_USERNAME may sign in. A database without that account
-	# (e.g. one prepared on the test stack under another name) would lock the
-	# Admin out, and reset-admin cannot create a missing account.
+	# as an active Admin (e.g. one prepared on the test stack under another
+	# name) would lock the Admin out, and reset-admin cannot create it.
 	admin=$(env_get SKLAD_ADMIN_USERNAME)
-	if [ -n "$admin" ] && ! LC_ALL=C grep -aq "$admin" "$src"; then
-		[ "${SKLAD_SKIP_ADMIN_CHECK:-0}" = 1 ] ||
-			die "$src has no account named '$admin' (SKLAD_ADMIN_USERNAME); the Admin could not sign in. Prepare it with the same admin username, or set SKLAD_SKIP_ADMIN_CHECK=1 if you are sure."
+	admin=${admin:-admin}
+	src_desc="schema and accounts NOT checked (SKLAD_SKIP_DB_CHECK=1)"
+	live_desc="the live database"
+	if [ "${SKLAD_SKIP_DB_CHECK:-0}" = 1 ]; then
+		echo "   ! SKLAD_SKIP_DB_CHECK=1: $src is not inspected"
+	else
+		insp=$(inspector_image) ||
+			die "no loaded sklad image has 'inspect-db' (2.0.12 or later), so $src cannot be checked. Deploy 2.0.12+ first, or set SKLAD_SKIP_DB_CHECK=1 if you are sure."
+		info=$(inspect_file "$src" "$insp") || die "$src is not a readable Sklad database (inspect-db with $insp failed; message above)"
+		src_schema=$(kv "$info" schema_version)
+		src_admins=$(kv "$info" admins)
+		src_items=$(kv "$info" items)
+		case "$src_schema" in ''|*[!0-9]*) die "unexpected inspect-db output for $src: $info" ;; esac
+		src_desc="$src_items items, schema $src_schema, active admins: ${src_admins:-none}"
+		live=$(inspect_live "$insp" 2>/dev/null) || live=
+		live_schema=$(kv "$live" schema_version)
+		case "$live_schema" in
+			''|*[!0-9]*) live_schema= ;;
+			*) live_desc="the live database ($(kv "$live" items) items, schema $live_schema)" ;;
+		esac
+		# The newest schema sklad:$tag can open: exact when the inspector is
+		# that image, else the live database's version (the app migrates it
+		# to the newest it knows at every start).
+		limit=$(kv "$info" supported_schema_version)
+		case "$insp:$limit" in
+			"sklad:$tag:"[0-9]*) ;;
+			*) limit=$live_schema ;;
+		esac
+		if [ -z "$limit" ]; then
+			echo "   ! could not tell which schema sklad:$tag supports; if $src is newer, the app does not start and the old database is put back"
+		elif [ "$src_schema" -gt "$limit" ]; then
+			die "$src has schema version $src_schema; sklad:$tag supports up to $limit and cannot open it. Deploy the release that wrote it first."
+		fi
+		case ",$src_admins," in
+			*",$admin,"*) ;;
+			*)
+				[ "${SKLAD_SKIP_ADMIN_CHECK:-0}" = 1 ] ||
+					die "$src has no active Admin named '$admin' (SKLAD_ADMIN_USERNAME; its active admins: ${src_admins:-none}), so the Admin could not sign in. Prepare it with the same admin username, or set SKLAD_SKIP_ADMIN_CHECK=1 if you are sure."
+				echo "   ! SKLAD_SKIP_ADMIN_CHECK=1: '$admin' is not an active Admin in $src"
+				;;
+		esac
 	fi
-	echo "This REPLACES the live database with $src."
-	echo "A backup is taken first; the current files are also kept in the volume"
-	echo "under /data/pre-restore-<time>/."
+	ts=$(date -u +%Y%m%dT%H%M%SZ)
+	echo "This REPLACES $live_desc"
+	echo "with $src ($src_desc)."
+	echo "A safety backup goes to $root/pre-restore-$ts/ first (never rotated);"
+	echo "the current files are also kept in the volume under /data/pre-restore-$ts/."
 	confirm restore
-	safety="none (sklad-app was not running)"
 	if running "$APP"; then
 		note "Backing up the current live database first"
-		saved=$(backup) || die "backup failed; nothing was changed"
+		saved=$( (backup "$root" "pre-restore-$ts") ) || die "backup failed; nothing was changed"
 		printf '%s\n' "$saved" | sed '$d'
 		safety=$(printf '%s\n' "$saved" | tail -n 1)
-		note "safety backup of the current database: $safety"
+	else
+		# The app is stopped, so the files themselves are consistent.
+		note "sklad-app is not running: copying the database files out of the volume"
+		safety="$root/pre-restore-$ts"
+		mkdir -p "$safety" && chmod 700 "$root" "$safety"
+		if docker run --rm --network none --user 0:0 --entrypoint sh -v "$DATA_VOLUME:/data:ro" "sklad:$tag" -c '
+			cd /data && set -- && for f in sklad.db sklad.db-wal sklad.db-shm; do [ ! -e "$f" ] || set -- "$@" "$f"; done
+			[ $# -gt 0 ] && tar -cf - "$@"' >"$safety/data.tar" &&
+			tar -xf "$safety/data.tar" -C "$safety"; then
+			rm -f "$safety/data.tar"
+			chmod 600 "$safety"/*
+			owner_fix "$safety"
+		else
+			rm -rf "$safety"
+			safety="none (no database in the volume to copy)"
+		fi
 	fi
+	note "safety backup of the current database: $safety"
 	compose stop app
-	ts=$(date -u +%Y%m%dT%H%M%SZ)
-	docker run --rm -i --entrypoint sh -v "$DATA_VOLUME:/data" "sklad:$tag" -c "
+	# Old files out first (WAL and SHM before the database itself, so put_back
+	# can tell how far it got), then the new file under a temporary name.
+	if ! docker run --rm -i --network none --entrypoint sh -v "$DATA_VOLUME:/data" "sklad:$tag" -c "
 		set -e
 		keep=/data/pre-restore-$ts
 		mkdir -p \"\$keep\"
-		for f in sklad.db sklad.db-wal sklad.db-shm; do
+		for f in sklad.db-wal sklad.db-shm sklad.db; do
 			[ ! -e /data/\$f ] || mv /data/\$f \"\$keep/\"
 		done
 		cat > /data/sklad.db.restoring
 		mv /data/sklad.db.restoring /data/sklad.db
 		chmod 600 /data/sklad.db
-	" <"$src"
-	compose start app
-	wait_healthy
+	" <"$src"; then
+		put_back "$ts" "$tag" || true
+		die "copying $src into the volume failed; the previous database was put back (safety backup: $safety)"
+	fi
+	if ! compose start app || ! wait_healthy; then
+		put_back "$ts" "$tag" || die "the restored database did not start AND putting the old one back failed; see above. Safety backup: $safety"
+		die "the restored database did not come up healthy (log above); the previous database is back and running. Nothing was restored. Safety backup: $safety"
+	fi
 	note "database restored from $src"
-	note "the database it replaced is in $safety (and /data/pre-restore-$ts in the volume)"
+	note "the database it replaced: $safety (and /data/pre-restore-$ts in the volume)"
+	note "Backing up the restored database"
+	(backup "$root") || echo "   ! backup of the restored database failed; run ./scripts/sklad-stack backup" >&2
 }
 
 restore_ca() {
@@ -324,16 +502,112 @@ data_dir() {
 	echo "$d"
 }
 
-# check [--quiet] — exit 1 when a container is not running/healthy or the data
-# disk has less than SKLAD_MIN_FREE_MB (1024) MB free. With
-# SKLAD_ALERT_WEBHOOK_URL in .env, posts once when a problem starts and once
-# when it is gone. --quiet prints only problems and changes (for cron).
+# https_ok IP PORT [NAME] — GET /api/v1/health over HTTPS. Without NAME the
+# request goes to https://IP:PORT with no SNI, as a browser does for an IP
+# address; with NAME it goes to https://NAME:PORT pinned to IP. Certificate
+# trust is not checked, only that the handshake and the proxy work. Uses curl,
+# else openssl (handshake only), else busybox wget in the Caddy image.
+https_ok() {
+	_ip=$1 _port=$2 _name=${3:-}
+	if command -v curl >/dev/null 2>&1; then
+		if [ -n "$_name" ]; then
+			set -- --resolve "$_name:$_port:$_ip" "https://$_name:$_port/api/v1/health"
+		else
+			set -- "https://$_ip:$_port/api/v1/health"
+		fi
+		_code=$(with_timeout 20 curl -sk --max-time 10 -o /dev/null -w '%{http_code}' "$@" 2>/dev/null || true)
+		[ "$_code" = 200 ]
+		return
+	fi
+	if command -v openssl >/dev/null 2>&1; then
+		if [ -n "$_name" ]; then
+			set -- -servername "$_name"
+		elif openssl s_client -help 2>&1 | grep -q noservername; then
+			set -- -noservername
+		else
+			set --
+		fi
+		with_timeout 20 openssl s_client -connect "$_ip:$_port" "$@" </dev/null 2>/dev/null |
+			grep -q -- '-----BEGIN CERTIFICATE-----'
+		return
+	fi
+	_img=$(docker inspect -f '{{.Config.Image}}' "$CADDY" 2>/dev/null || true)
+	[ -n "$_img" ] || return 1
+	if [ -n "$_name" ]; then
+		with_timeout 30 docker run --rm --network host --add-host "$_name:$_ip" --entrypoint wget "$_img" \
+			-q --no-check-certificate -T 10 -O /dev/null "https://$_name:$_port/api/v1/health" >/dev/null 2>&1
+	else
+		with_timeout 30 docker run --rm --network host --entrypoint wget "$_img" \
+			-q --no-check-certificate -T 10 -O /dev/null "https://$_ip:$_port/api/v1/health" >/dev/null 2>&1
+	fi
+}
+
+# tls [--quiet] — HTTPS by IP (no SNI) and by SKLAD_HOST / SKLAD_HOST_ALT,
+# probed from the NAS. Exit 1 when one of them fails. --quiet prints failures only.
+tls_check() {
+	_q=0
+	[ "${1:-}" != --quiet ] || _q=1
+	ip=$(env_get SKLAD_LAN_IP)
+	port=$(env_get SKLAD_HTTPS_PORT)
+	port=${port:-443}
+	host=$(env_get SKLAD_HOST)
+	alt=$(env_get SKLAD_HOST_ALT)
+	if [ -z "$ip" ]; then
+		echo "   ! SKLAD_LAN_IP is empty in $ENVFILE: HTTPS by IP cannot work"
+		return 1
+	fi
+	_fail=0
+	for n in "" "${host:-sklad.local}" "${alt:-sklad}"; do
+		if [ -n "$n" ]; then what="https://$n:$port (name, pinned to $ip)"; else what="https://$ip:$port (IP, no SNI)"; fi
+		if https_ok "$ip" "$port" "$n"; then
+			[ $_q = 1 ] || echo "   OK      $what"
+		else
+			echo "   FAILED  $what"
+			_fail=1
+		fi
+	done
+	return $_fail
+}
+
+# check_lock — one check at a time: a cron run that finds another one still
+# busy (docker hanging) skips; a lock older than 10 minutes counts as stale.
+check_lock() {
+	if ! mkdir "$CHECK_LOCK" 2>/dev/null; then
+		[ -n "$(find "$CHECK_LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ] || return 1
+		rm -rf "$CHECK_LOCK"
+		mkdir "$CHECK_LOCK" 2>/dev/null || return 1
+	fi
+	trap 'rmdir "$CHECK_LOCK" 2>/dev/null || true' EXIT
+	trap 'exit 1' INT TERM HUP
+}
+
+# check [--quiet] [DIR] — exit 1 when a container is not running/healthy,
+# HTTPS by IP or name fails, the data disk has less than SKLAD_MIN_FREE_MB
+# (1024) MB free, or the newest backup in DIR (default <share>/Backup/sklad) is
+# older than SKLAD_BACKUP_MAX_AGE_HOURS (36). With SKLAD_ALERT_WEBHOOK_URL in
+# .env, posts once when a problem is seen by two checks in a row (a deploy or
+# a container recreate does not alert) and once when it is gone. --quiet
+# prints only problems and changes (for cron).
 check() {
 	quiet=0
-	[ "${1:-}" != --quiet ] || quiet=1
+	root=
+	for a in "$@"; do
+		case "$a" in
+			--quiet) quiet=1 ;;
+			*) root=$a ;;
+		esac
+	done
+	root=${root:-${SKLAD_BACKUP_DIR:-$DEFAULT_BACKUP_ROOT}}
+	now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	if ! check_lock; then
+		echo "$now sklad-stack check: skipped, another check is still running ($CHECK_LOCK)"
+		return 0
+	fi
+	rotate_log "$root/check.log"
+	rotate_log "$root/backup.log"
 	problems=
 	for c in "$APP" "$CADDY"; do
-		st=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null || echo "missing")
+		st=$(with_timeout 30 docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null || echo "missing")
 		case "$st" in
 			"running healthy"|"running starting"|"running none") ;;
 			*) problems="$problems
@@ -341,6 +615,18 @@ check() {
 		esac
 		[ $quiet = 1 ] || echo "   $c: $st"
 	done
+	# HTTPS as the devices use it; only meaningful while both containers run.
+	if [ -z "$problems" ]; then
+		if [ $quiet = 1 ]; then
+			out=$(tls_check --quiet) || problems="$problems
+- HTTPS probe failed:
+$out
+  (./scripts/sklad-stack tls; docs/DEPLOY-QNAP.md \"Verifying HTTPS by IP\")"
+		else
+			tls_check || problems="$problems
+- HTTPS by IP or name failed (see above)"
+		fi
+	fi
 	dir=$(data_dir)
 	mb=$(df -Pk "$dir" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }')
 	if [ -n "$mb" ]; then
@@ -348,22 +634,39 @@ check() {
 		[ "$mb" -ge "$MIN_FREE_MB" ] || problems="$problems
 - only $mb MB free on the data disk ($dir)"
 	fi
-	now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	# Time-named folders only (pre-restore-* and the like do not count).
+	newest=$(ls -1d "$root"/[0-9]*T[0-9]*Z 2>/dev/null | sort | tail -n 1)
+	if [ -z "$newest" ]; then
+		problems="$problems
+- no backup folder in $root (./scripts/sklad-stack backup; schedule it with sudo ./scripts/sklad-stack schedule)"
+	elif [ -z "$(find "$newest" -maxdepth 0 -mmin -$((BACKUP_MAX_AGE_H * 60)) 2>/dev/null)" ]; then
+		problems="$problems
+- newest backup $newest is older than $BACKUP_MAX_AGE_H h (see $root/backup.log)"
+	else
+		[ $quiet = 1 ] || echo "   newest backup: $newest"
+	fi
 	host=$(hostname 2>/dev/null || echo NAS)
 	url=$(env_get SKLAD_ALERT_WEBHOOK_URL)
 	if [ -n "$problems" ]; then
 		echo "$now sklad-stack check: PROBLEM$problems"
-		if [ -n "$url" ] && [ ! -f "$ALERT_STATE" ]; then
-			if discord_post ":warning: Sklad on $host needs attention ($now):$problems
-On the NAS: cd $HERE && ./scripts/sklad-stack ps"; then
-				echo "$now" >"$ALERT_STATE" 2>/dev/null && owner_fix "$ALERT_STATE"
-				echo "   alert posted to Discord"
-			else
-				echo "   ! the Discord alert could not be posted; next run retries" >&2
+		if [ ! -f "$ALERT_STATE" ]; then
+			if [ ! -f "$CHECK_FAILING" ]; then
+				echo "$now" >"$CHECK_FAILING" 2>/dev/null && owner_fix "$CHECK_FAILING"
+				echo "   first failing check; an alert follows if the next one fails too"
+			elif [ -n "$url" ]; then
+				since=$(cat "$CHECK_FAILING" 2>/dev/null || echo "$now")
+				if discord_post ":warning: Sklad on $host needs attention (since $since):$problems
+On the NAS: cd $HERE && ./scripts/sklad-stack check"; then
+					echo "$since" >"$ALERT_STATE" 2>/dev/null && owner_fix "$ALERT_STATE"
+					echo "   alert posted to Discord"
+				else
+					echo "   ! the Discord alert could not be posted; next run retries" >&2
+				fi
 			fi
 		fi
 		return 1
 	fi
+	rm -f "$CHECK_FAILING"
 	if [ -f "$ALERT_STATE" ]; then
 		since=$(cat "$ALERT_STATE" 2>/dev/null || true)
 		if [ -z "$url" ] || discord_post ":white_check_mark: Sklad on $host is healthy again ($now; problem since $since)."; then
@@ -396,7 +699,7 @@ schedule() {
 	owner_fix "$root"
 	cron_edit \
 		"30 2 * * * $HERE/scripts/sklad-stack backup $root >>$root/backup.log 2>&1 $CRON_MARK" \
-		"*/5 * * * * $HERE/scripts/sklad-stack check --quiet >>$root/check.log 2>&1 $CRON_MARK"
+		"*/5 * * * * $HERE/scripts/sklad-stack check --quiet $root >>$root/check.log 2>&1 $CRON_MARK"
 	note "scheduled in $CRONTAB:"
 	grep -F "$CRON_MARK" "$CRONTAB" | sed 's/^/   /'
 	[ -n "$(env_get SKLAD_ALERT_WEBHOOK_URL)" ] ||
@@ -424,8 +727,10 @@ prune() {
 			echo "   ! could not remove sklad:$t (in use?)"
 		fi
 	done
-	note "Removing dangling images and build cache older than 7 days"
-	docker image prune -f >/dev/null || echo "   ! docker image prune failed"
+	# Only dangling images built from the Sklad Dockerfile (label sklad=1, e.g.
+	# a tag overwritten by --rebuild): other apps on the NAS are not ours.
+	note "Removing dangling Sklad images and build cache older than 7 days"
+	docker image prune -f --filter label=sklad=1 >/dev/null || echo "   ! docker image prune failed"
 	docker builder prune -f --filter until=168h >/dev/null 2>&1 || echo "   (no build cache to prune)"
 	docker image ls sklad
 }
@@ -476,6 +781,7 @@ case "$cmd" in
 		;;
 	backup)      backup "$@" ;;
 	check)       check "$@" ;;
+	tls)         tls_check "$@" ;;
 	schedule)    schedule "$@" ;;
 	unschedule)  cron_edit; note "removed the sklad-stack lines from $CRONTAB" ;;
 	prune)       prune ;;
@@ -487,7 +793,7 @@ case "$cmd" in
 	config)      compose config "$@" ;;
 	compose)     compose "$@" ;;
 	*)
-		sed -n '4,37p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '4,46p' "$0" | sed 's/^# \{0,1\}//'
 		[ -z "$cmd" ] || exit 1
 		;;
 esac

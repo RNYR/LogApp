@@ -5,6 +5,66 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.12] - 2026-12-14
+
+Fixes from the second round of outside reviews (backend, frontend, operations)
+and the live probe of 2026-12-14. No database migrations: an upgrade from
+2.0.9–2.0.11 keeps the data as it is.
+
+### Fixed
+
+- **HTTPS by IP / VPN.** A normal upgrade now checks before anything changes:
+  `SKLAD_LAN_IP` must be set, `sklad-app` and `sklad-caddy` must use the
+  `sklad_sklad_data` / `sklad_caddy_data` volumes, and the Caddy image is pulled
+  first. A hand-recreated `sklad-caddy` (wrong project label) is replaced. After
+  the switch, the new `sklad-stack tls` proves HTTPS works by IP and by name;
+  `check` runs it too.
+- **A new rental inherited the previous one.** Saving an item out of
+  Feasibility kept the old renter, dates and note (an instantly overdue return
+  date). Leaving Feasibility now clears them; the form asks for a renter.
+- **Refresh in the rental form overwrote other people's changes.** Individual
+  edits now send only the fields you changed, rebased on the fresh values.
+- **New inventory entries were created twice** when a later one failed and you
+  retried. Each entry leaves the list as soon as it is saved.
+- **Signed out without noticing.** An expired session now shows the sign-in
+  page instead of silently browsing as a guest. The CSRF token comes from the
+  server (fixes 403s on the test stack, whose cookie has another name).
+- **Camera stayed on** when you left the Scan page while it was starting, and a
+  double tap on Start opened two streams.
+- **Overdue report** retried partly delivered reports (duplicates in Discord)
+  and permanent errors such as a deleted webhook. It no longer does.
+- **Admin lock-out:** failed sign-ins from one address no longer block the
+  Admin from every address.
+- **Public scan log** could grow without limit: codes over 128 characters are
+  refused, anonymous resolves are limited (1200 per 10 minutes), and scan
+  events older than 180 days and Discord deliveries older than a year are
+  pruned before each backup.
+- **Legacy import** matched types and statuses case-sensitively and accepted
+  malformed dates.
+- The app's own one-year HSTS header is gone (Caddy decides; it sends 0).
+- Wrong current password on the change-password page says so. The overdue hint
+  now says "0 = due today or overdue". Renaming a person survives (de)activating
+  another. Archived items drop out of the rental form on Refresh.
+
+### Operations
+
+- `restore-db` checks the file with the new `sklad inspect-db` (schema version
+  and that `SKLAD_ADMIN_USERNAME` is an active Admin), keeps a never-rotated
+  `Backup/sklad/pre-restore-<time>/`, puts the old database back by itself if
+  the restored one does not come up, and backs up after success.
+- A test-stack wipe saves the test database to
+  `Backup/sklad-test/pre-wipe-<time>/` first (`--force-wipe` to skip), treats a
+  failed volume removal as fatal and no longer starts the stack. `test-stack up`
+  on an empty volume refuses an admin other than the live one.
+  `.env.test.example` defaults to `pekat`.
+- `check`: timeouts, a lock, alerts only after 2 failures in a row, an alert
+  when the newest backup is older than 36 h, log rotation. **After upgrading,
+  run `sudo ./scripts/sklad-stack schedule` once** (new cron line).
+- `prune` removes only Sklad images (label `sklad=1`). The pre-deploy backup
+  saves the installed `.env` and Caddyfile, not the new bundle's.
+- Base image `alpine:3.23.8`. Docs: two operator flows (upgrade live keeping
+  the data; fresh test database → promote), "Verifying HTTPS by IP".
+
 ## [2.0.11] - 2026-12-03
 
 Fixes from the outside review of 2026-12-02.
